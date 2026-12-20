@@ -3784,6 +3784,34 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     };
 
     // no output file for --dry-run
+    auto is_hadamard_foldable_weight = [](const std::string & name) {
+        static const char * kinds[] = {
+            "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate", "attn_output",
+            "ffn_gate", "ffn_up", "ffn_down",
+            "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+            "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+            "ssm_out",
+            "shortconv.in_proj", "shortconv.out_proj",
+        };
+        if (name.compare(0, 4, "blk.") != 0) {
+            return false;
+        }
+        size_t pos = 4;
+        while (pos < name.size() && isdigit((unsigned char) name[pos])) {
+            pos++;
+        }
+        if (pos == 4 || pos >= name.size() || name[pos] != '.') {
+            return false;
+        }
+        pos++;
+        for (const char * kind : kinds) {
+            const std::string suffix = std::string(kind) + ".weight";
+            if (name.compare(pos, std::string::npos, suffix) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::unordered_set<std::string> hadamard_weights;
     if (params->hadamard) {
         if (gguf_find_key(ml.metadata, "prism.hadamard.version") >= 0) {
@@ -3795,8 +3823,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             const std::string & name = metadata[i].name;
             if ((ttype == GGML_TYPE_TCQ1_5 || ttype == GGML_TYPE_TCQ2_0) &&
                     tensors[i]->tensor->ne[0] % 128 == 0 &&
-                    name.find("token_embd") == std::string::npos &&
-                    name.find("output.weight") == std::string::npos) {
+                    is_hadamard_foldable_weight(name)) {
                 hadamard_weights.insert(name);
                 weight_names.push_back(name.c_str());
             }
