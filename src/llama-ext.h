@@ -199,6 +199,22 @@ LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
 LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 
+// experimental YAQA output-hessian adaptive rounding view (keeps include/llama.h ABI unchanged)
+struct llama_yaqa_sketch_view;
+struct llama_yaqa_quant_stats;
+
+LLAMA_API size_t llama_yaqa_quantize_matrix(
+        ggml_type type,
+        const float * src,
+        void * dst,
+        int64_t nrows,
+        int64_t n_per_row,
+        const float * imatrix_h,
+        const float * imatrix_mu,
+        const llama_yaqa_sketch_view & sketch,
+        float strength,
+        llama_yaqa_quant_stats * stats_out);
+
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);

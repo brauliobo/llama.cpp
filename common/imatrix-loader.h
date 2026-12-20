@@ -20,11 +20,31 @@ inline constexpr const char * LLM_KV_IMATRIX_PROBE_CHUNK_SIZE  = "imatrix.probe.
 inline constexpr const char * LLM_KV_IMATRIX_PROBE_CHUNK_COUNT = "imatrix.probe.chunk_count";
 inline constexpr const char * LLM_KV_IMATRIX_PROBE_DATASET     = "imatrix.probe.dataset";
 
+inline constexpr const char * LLM_KV_IMATRIX_YAQA_VERSION     = "imatrix.yaqa.version";
+inline constexpr const char * LLM_KV_IMATRIX_YAQA_METHOD      = "imatrix.yaqa.method";
+inline constexpr const char * LLM_KV_IMATRIX_YAQA_RANK        = "imatrix.yaqa.rank";
+inline constexpr const char * LLM_KV_IMATRIX_YAQA_EPSILON     = "imatrix.yaqa.epsilon";
+inline constexpr const char * LLM_KV_IMATRIX_YAQA_CHUNK_COUNT = "imatrix.yaqa.chunk_count";
+inline constexpr const char * LLM_KV_IMATRIX_YAQA_CHUNK_SIZE  = "imatrix.yaqa.chunk_size";
+
+inline constexpr uint32_t     LLM_IMATRIX_YAQA_VERSION = 1;
+inline constexpr const char * LLM_IMATRIX_YAQA_METHOD  = "projected_fisher_fd";
+
+struct common_imatrix_yaqa_sketch {
+    int64_t m = 0; // output rows
+    int64_t r = 0; // sketch rank
+    int64_t e = 0; // expert count (1 for dense)
+    std::vector<float>   d; // [m, e]
+    std::vector<float>   u; // [m, r, e]
+    std::vector<int64_t> n; // [e]
+};
+
 struct common_imatrix_entry {
     std::vector<float>   sums;
     std::vector<float>   activations;
     std::vector<int64_t> counts;
     std::vector<float>   stats;
+    common_imatrix_yaqa_sketch yaqa;
 };
 
 struct common_imatrix_probe {
@@ -49,6 +69,13 @@ struct common_imatrix {
     int32_t     probe_chunk_size  = 0;
     int32_t     probe_chunk_count = 0;
     std::string probe_dataset;
+
+    uint32_t    yaqa_version     = 0;
+    std::string yaqa_method;
+    uint32_t    yaqa_rank        = 0;
+    float       yaqa_epsilon     = 0.0f;
+    uint32_t    yaqa_chunk_count = 0;
+    uint32_t    yaqa_chunk_size  = 0;
 };
 
 bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix);

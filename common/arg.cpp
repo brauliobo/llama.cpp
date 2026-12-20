@@ -3306,6 +3306,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
     add_opt(common_arg(
+        {"--yaqa-probe"},
+        string_format("collect YAQA output-hessian sensitivity sketch (default: %s)", params.yaqa_probe ? "true" : "false"),
+        [](common_params & params) {
+            params.yaqa_probe = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--yaqa-rank"}, "R",
+        string_format("rank of the YAQA output sensitivity sketch, 1..16 (default: %d)", params.yaqa_rank),
+        [](common_params & params, int value) {
+            params.yaqa_rank = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--yaqa-epsilon"}, "E",
+        string_format("relative perturbation magnitude for YAQA probe (default: %g)", params.yaqa_epsilon),
+        [](common_params & params, const std::string & value) {
+            params.yaqa_epsilon = std::stof(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
         {"--ids"},
         string_format("only print the token IDs, in a Python-parseable list form like [1, 2, 3] (default: %s)", params.tokenize_ids ? "true" : "false"),
         [](common_params & params) {

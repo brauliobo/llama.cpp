@@ -79,6 +79,56 @@ static bool common_imatrix_load_legacy(const std::string & fname, common_imatrix
     return true;
 }
 
+static bool common_imatrix_load_yaqa_meta(const struct gguf_context * ctx_gguf, const std::string & fname, common_imatrix & imatrix) {
+    const struct {
+        const char *   key;
+        enum gguf_type type;
+    } keys[] = {
+        { LLM_KV_IMATRIX_YAQA_VERSION,     GGUF_TYPE_UINT32  },
+        { LLM_KV_IMATRIX_YAQA_METHOD,      GGUF_TYPE_STRING  },
+        { LLM_KV_IMATRIX_YAQA_RANK,        GGUF_TYPE_UINT32  },
+        { LLM_KV_IMATRIX_YAQA_EPSILON,     GGUF_TYPE_FLOAT32 },
+        { LLM_KV_IMATRIX_YAQA_CHUNK_COUNT, GGUF_TYPE_UINT32  },
+        { LLM_KV_IMATRIX_YAQA_CHUNK_SIZE,  GGUF_TYPE_UINT32  },
+    };
+
+    int64_t ids[std::size(keys)];
+    int n_found = 0;
+    for (size_t i = 0; i < std::size(keys); ++i) {
+        ids[i] = gguf_find_key(ctx_gguf, keys[i].key);
+        n_found += ids[i] != -1;
+    }
+    if (n_found == 0) { return true; }
+
+    for (size_t i = 0; i < std::size(keys); ++i) {
+        if (ids[i] != -1 && gguf_get_kv_type(ctx_gguf, ids[i]) != keys[i].type) {
+            LOG_ERR("%s: %s in %s is the wrong type\n", __func__, keys[i].key, fname.c_str());
+            return false;
+        }
+    }
+
+    imatrix.yaqa_version     = ids[0] != -1 ? gguf_get_val_u32(ctx_gguf, ids[0]) : 0;
+    imatrix.yaqa_method      = ids[1] != -1 ? gguf_get_val_str(ctx_gguf, ids[1]) : "";
+    imatrix.yaqa_rank        = ids[2] != -1 ? gguf_get_val_u32(ctx_gguf, ids[2]) : 0;
+    imatrix.yaqa_epsilon     = ids[3] != -1 ? gguf_get_val_f32(ctx_gguf, ids[3]) : 0.0f;
+    imatrix.yaqa_chunk_count = ids[4] != -1 ? gguf_get_val_u32(ctx_gguf, ids[4]) : 0;
+    imatrix.yaqa_chunk_size  = ids[5] != -1 ? gguf_get_val_u32(ctx_gguf, ids[5]) : 0;
+
+    if (imatrix.yaqa_version != LLM_IMATRIX_YAQA_VERSION) {
+        LOG_ERR("%s: unsupported %s=%u in %s\n", __func__, LLM_KV_IMATRIX_YAQA_VERSION, imatrix.yaqa_version, fname.c_str());
+        return false;
+    }
+    if (imatrix.yaqa_rank < 1 || imatrix.yaqa_rank > 16) {
+        LOG_ERR("%s: invalid %s=%u in %s\n", __func__, LLM_KV_IMATRIX_YAQA_RANK, imatrix.yaqa_rank, fname.c_str());
+        return false;
+    }
+    if (!(imatrix.yaqa_epsilon > 0.0f && std::isfinite(imatrix.yaqa_epsilon))) {
+        LOG_ERR("%s: invalid %s=%g in %s\n", __func__, LLM_KV_IMATRIX_YAQA_EPSILON, imatrix.yaqa_epsilon, fname.c_str());
+        return false;
+    }
+    return true;
+}
+
 static bool common_imatrix_load_probes(const struct gguf_context * ctx_gguf, const std::string & fname, common_imatrix & imatrix) {
     const struct {
         const char *   key;
@@ -215,16 +265,28 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
         return false;
     }
 
+    if (!common_imatrix_load_yaqa_meta(ctx_gguf, fname, imatrix)) {
+        gguf_free(ctx_gguf);
+        ggml_free(ctx);
+        return false;
+    }
+
     const std::string in_sum_suffix{ ".in_sum" };
     const std::string in_sum2_suffix{ ".in_sum2" };
     const std::string counts_suffix{ ".counts" };
     const std::string stats_suffix{ ".stats" };
+    const std::string out_d_suffix{ ".out_d" };
+    const std::string out_u_suffix{ ".out_u" };
+    const std::string out_n_suffix{ ".out_n" };
 
     struct sum_tensors {
         struct ggml_tensor * in_sum  = nullptr;
         struct ggml_tensor * in_sum2 = nullptr;
         struct ggml_tensor * counts  = nullptr;
         struct ggml_tensor * stats   = nullptr;
+        struct ggml_tensor * out_d   = nullptr;
+        struct ggml_tensor * out_u   = nullptr;
+        struct ggml_tensor * out_n   = nullptr;
     };
 
     std::map<std::string, sum_tensors> sums_counts_for;
@@ -240,6 +302,12 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
             sums_counts_for[std::move(name)].counts = cur;
         } else if (string_remove_suffix(name, stats_suffix)) {
             sums_counts_for[std::move(name)].stats = cur;
+        } else if (string_remove_suffix(name, out_d_suffix)) {
+            sums_counts_for[std::move(name)].out_d = cur;
+        } else if (string_remove_suffix(name, out_u_suffix)) {
+            sums_counts_for[std::move(name)].out_u = cur;
+        } else if (string_remove_suffix(name, out_n_suffix)) {
+            sums_counts_for[std::move(name)].out_n = cur;
         }
     }
 
@@ -249,6 +317,34 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
         const struct ggml_tensor * in_sum2 = sc.second.in_sum2;
         const struct ggml_tensor * counts  = sc.second.counts;
         const struct ggml_tensor * stats   = sc.second.stats;
+        const struct ggml_tensor * out_d   = sc.second.out_d;
+        const struct ggml_tensor * out_u   = sc.second.out_u;
+        const struct ggml_tensor * out_n   = sc.second.out_n;
+
+        const bool has_any_out = out_d || out_u || out_n;
+        if (has_any_out) {
+            if (!out_d || !out_u || !out_n) {
+                LOG_ERR("%s: incomplete YAQA sketch tensors for %s\n", __func__, name.c_str());
+                gguf_free(ctx_gguf);
+                ggml_free(ctx);
+                return false;
+            }
+            if (out_d->type != GGML_TYPE_F32 || out_u->type != GGML_TYPE_F32 || out_n->type != GGML_TYPE_I64) {
+                LOG_ERR("%s: invalid YAQA sketch tensor types for %s\n", __func__, name.c_str());
+                gguf_free(ctx_gguf);
+                ggml_free(ctx);
+                return false;
+            }
+            const int64_t m = out_d->ne[0];
+            const int64_t e = out_d->ne[1];
+            const int64_t r = out_u->ne[1];
+            if (m < 1 || r < 1 || e < 1 || out_u->ne[0] != m || out_u->ne[2] != e || out_n->ne[0] != e) {
+                LOG_ERR("%s: mismatched YAQA sketch dimensions for %s\n", __func__, name.c_str());
+                gguf_free(ctx_gguf);
+                ggml_free(ctx);
+                return false;
+            }
+        }
 
         if (!in_sum2 || !counts || (in_sum != nullptr && ggml_nelements(in_sum) != ggml_nelements(in_sum2))) {
             LOG_ERR("%s: mismatched sums and counts for %s\n", __func__, name.c_str());
@@ -290,6 +386,39 @@ bool common_imatrix_load(const std::string & fname, common_imatrix & imatrix) {
             const int64_t n_stats = ggml_nelements(stats);
             e.stats.resize(n_stats);
             for (int64_t j = 0; j < n_stats; ++j) { e.stats[j] = ((const float *) stats->data)[j]; }
+        }
+
+        if (has_any_out) {
+            e.yaqa.m = out_d->ne[0];
+            e.yaqa.e = out_d->ne[1];
+            e.yaqa.r = out_u->ne[1];
+
+            const int64_t nd = e.yaqa.m * e.yaqa.e;
+            const int64_t nu = e.yaqa.m * e.yaqa.r * e.yaqa.e;
+            e.yaqa.d.resize(nd);
+            e.yaqa.u.resize(nu);
+            e.yaqa.n.resize(e.yaqa.e);
+
+            std::memcpy(e.yaqa.d.data(), out_d->data, nd * sizeof(float));
+            std::memcpy(e.yaqa.u.data(), out_u->data, nu * sizeof(float));
+            std::memcpy(e.yaqa.n.data(), out_n->data, e.yaqa.e * sizeof(int64_t));
+
+            for (int64_t j = 0; j < nd; ++j) {
+                if (!std::isfinite(e.yaqa.d[j]) || e.yaqa.d[j] < 0.0f) {
+                    LOG_ERR("%s: invalid out_d value for %s\n", __func__, name.c_str());
+                    gguf_free(ctx_gguf);
+                    ggml_free(ctx);
+                    return false;
+                }
+            }
+            for (int64_t j = 0; j < nu; ++j) {
+                if (!std::isfinite(e.yaqa.u[j])) {
+                    LOG_ERR("%s: non-finite out_u value for %s\n", __func__, name.c_str());
+                    gguf_free(ctx_gguf);
+                    ggml_free(ctx);
+                    return false;
+                }
+            }
         }
     }
 

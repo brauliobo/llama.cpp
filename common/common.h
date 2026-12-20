@@ -787,6 +787,8 @@ struct common_params {
     int32_t i_chunk        =  0; // start processing from this chunk
     int8_t  imat_dat       =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
     int32_t n_probe_chunks =  2; // chunks the dkl probe scores per tensor
+    int32_t yaqa_rank      =  4; // low-rank output sensitivity sketch rank (1..16)
+    float   yaqa_epsilon   = 0.01f; // relative perturbation scale for yaqa probe
 
     bool process_output         = false; // collect data for the output tensor
     bool compute_ppl            = true;  // whether to compute perplexity
@@ -794,6 +796,7 @@ struct common_params {
     bool activation_statistics  = false; // generate data to calculate activation based statistics
     bool parse_special          = false; // whether to parse special tokens during imatrix tokenization
     bool dkl_probe              = false; // measure the degrade-one delta-KL of each tensor
+    bool yaqa_probe             = false; // collect output-hessian sensitivity sketch for yaqa rounding
 
     // cvector-generator params
     int n_pca_batch = 100;

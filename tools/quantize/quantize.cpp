@@ -138,6 +138,10 @@ static void usage(const char * executable) {
     printf("                                      disable k-quant mixtures and quantize all tensors to the same type\n");
     printf("  --imatrix file_name\n");
     printf("                                      use data in file_name as importance matrix for quant optimizations\n");
+    printf("  --yaqa-rounding\n");
+    printf("                                      enable YAQA output-hessian adaptive rounding (requires imatrix YAQA sketch)\n");
+    printf("  --yaqa-strength S\n");
+    printf("                                      YAQA adaptive rounding strength in [0, 1] (default: 1.0)\n");
     printf("  --include-weights tensor_name\n");
     printf("                                      use importance matrix for this/these tensor(s)\n");
     printf("  --exclude-weights tensor_name\n");
@@ -649,6 +653,8 @@ int llama_quantize(int argc, char ** argv) {
 
     int arg_idx = 1;
     std::string imatrix_file;
+    bool        yaqa_rounding = false;
+    float       yaqa_strength = 1.0f;
     std::vector<std::string> included_weights;
     std::vector<std::string> excluded_weights;
     std::vector<llama_model_kv_override> kv_overrides;
@@ -728,6 +734,18 @@ int llama_quantize(int argc, char ** argv) {
         } else if (strcmp(argv[arg_idx], "--imatrix") == 0) {
             if (arg_idx < argc-1) {
                 imatrix_file = argv[++arg_idx];
+            } else {
+                usage(argv[0]);
+            }
+        } else if (strcmp(argv[arg_idx], "--yaqa-rounding") == 0) {
+            yaqa_rounding = true;
+        } else if (strcmp(argv[arg_idx], "--yaqa-strength") == 0) {
+            if (arg_idx < argc-1) {
+                yaqa_strength = std::stof(argv[++arg_idx]);
+                if (!(yaqa_strength >= 0.0f && yaqa_strength <= 1.0f && std::isfinite(yaqa_strength))) {
+                    fprintf(stderr, "error: --yaqa-strength must be in [0, 1]\n");
+                    return 1;
+                }
             } else {
                 usage(argv[0]);
             }

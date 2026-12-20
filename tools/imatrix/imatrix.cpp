@@ -5,6 +5,7 @@
 #include "ggml-cpp.h"
 #include "gguf.h"
 #include "imatrix-loader.h"
+#include "yaqa-probe.h"
 #include "log.h"
 #include "speculative.h"
 #include "../../src/llama-ext.h"
@@ -2468,6 +2469,18 @@ int main(int argc, char ** argv) {
         }
         params.load_mode = LLAMA_LOAD_MODE_NONE;
         params.lazy_mode = LLAMA_LAZY_MODE_OFF;
+    }
+    if (params.yaqa_probe) {
+        if (params.yaqa_rank < 1 || params.yaqa_rank > 16) {
+            LOG_ERR("%s: --yaqa-rank must be in range 1..16\n", __func__);
+            return 1;
+        }
+        if (!(params.yaqa_epsilon > 0.0f && std::isfinite(params.yaqa_epsilon))) {
+            LOG_ERR("%s: --yaqa-epsilon must be a positive finite number\n", __func__);
+            return 1;
+        }
+    }
+    if (false) {
     }
 
     g_collector.set_params(params);
