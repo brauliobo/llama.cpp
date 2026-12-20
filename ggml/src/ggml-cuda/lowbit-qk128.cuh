@@ -98,8 +98,8 @@ static __device__ __forceinline__ void dequantize_qk128_pair(
     const typename traits::block_t * blk = (const typename traits::block_t *) vx + ib;
     const float d = traits::scale(blk);
     float vals[4];
-    traits::decode_4(blk, iqs / 2, vals);
-    const int base = (iqs & 1) * 2;
+    traits::decode_4(blk, iqs / 4, vals);
+    const int base = (iqs & 3);
     v.x = d * vals[base + 0];
     v.y = d * vals[base + 1];
 }
