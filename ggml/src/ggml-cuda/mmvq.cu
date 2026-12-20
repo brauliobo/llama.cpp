@@ -10,6 +10,7 @@
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "lowbit-qk128.cuh"
 
 #include <algorithm>
 #include <cstdint>
