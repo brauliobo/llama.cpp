@@ -203,6 +203,21 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 struct llama_yaqa_sketch_view;
 struct llama_yaqa_quant_stats;
 
+struct llama_model_yaqa_sketch_data {
+    const char *    name = nullptr; // tensor name (nullptr terminates array)
+    const float *   d    = nullptr; // [m * e]
+    const float *   u    = nullptr; // [m * r * e]
+    const int64_t * n    = nullptr; // [e]
+    int64_t         m    = 0;
+    int64_t         r    = 0;
+    int64_t         e    = 0;
+};
+
+struct llama_model_yaqa_params {
+    const llama_model_yaqa_sketch_data * sketches = nullptr; // nullptr-name terminated
+    float strength = 0.0f;
+};
+
 LLAMA_API size_t llama_yaqa_quantize_matrix(
         ggml_type type,
         const float * src,
@@ -214,6 +229,12 @@ LLAMA_API size_t llama_yaqa_quantize_matrix(
         const llama_yaqa_sketch_view & sketch,
         float strength,
         llama_yaqa_quant_stats * stats_out);
+
+LLAMA_API uint32_t llama_model_quantize_yaqa(
+        const char * fname_inp,
+        const char * fname_out,
+        const llama_model_quantize_params * params,
+        const llama_model_yaqa_params * yaqa_params);
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers

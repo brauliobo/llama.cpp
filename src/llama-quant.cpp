@@ -3,6 +3,7 @@
 #include "llama-model-loader.h"
 #include "llama-ext.h"
 #include "llama-quant.h"
+#include "llama-quant-yaqa.h"
 
 #include <algorithm>
 #include <array>
@@ -849,12 +850,39 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     int64_t n_per_row,
     const float * imatrix,
     std::vector<std::thread> & workers,
-    const int nthread
+    const int nthread,
+    const float * imatrix_mu = nullptr,
+    const llama_model_yaqa_sketch_data * yaqa_sketch = nullptr,
+    float yaqa_strength = 0.0f
 ) {
     const size_t row_size = ggml_row_size(new_type, n_per_row);
 
     auto imatrix_for_row = [=](int64_t row_global) {
         return imatrix ? imatrix + (row_global / nrows_per_expert) * n_per_row : nullptr;
+    };
+    auto mu_for_row = [=](int64_t row_global) {
+        return imatrix_mu ? imatrix_mu + (row_global / nrows_per_expert) * n_per_row : nullptr;
+    };
+    const bool yaqa_active = yaqa_strength > 0.0f && yaqa_sketch != nullptr &&
+        yaqa_sketch->d != nullptr && yaqa_sketch->u != nullptr &&
+        yaqa_sketch->m == nrows_per_expert && yaqa_sketch->e > 0;
+
+    auto quantize_slice = [=](const float * src_slice, void * dst_slice, int64_t row_global, int64_t this_nrow) -> size_t {
+        const float * h_ptr = imatrix_for_row(row_global);
+        if (yaqa_active && this_nrow == nrows_per_expert) {
+            const int64_t expert_idx = row_global / nrows_per_expert;
+            if (expert_idx >= 0 && expert_idx < yaqa_sketch->e) {
+                llama_yaqa_sketch_view view;
+                view.d = yaqa_sketch->d + expert_idx * yaqa_sketch->m;
+                view.u = yaqa_sketch->u + expert_idx * yaqa_sketch->m * yaqa_sketch->r;
+                view.m = yaqa_sketch->m;
+                view.r = yaqa_sketch->r;
+                return llama_yaqa_quantize_matrix(
+                    new_type, src_slice, dst_slice, this_nrow, n_per_row,
+                    h_ptr, mu_for_row(row_global), view, yaqa_strength, nullptr);
+            }
+        }
+        return ggml_quantize_chunk(new_type, src_slice, dst_slice, 0, this_nrow, n_per_row, h_ptr);
     };
 
     if (nthread < 2) {
@@ -864,7 +892,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             const int64_t row_global = first_row + row;
             const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            size_t this_size = quantize_slice(f32_data + row * n_per_row, this_data, row_global, this_nrow);
             if (!ggml_validate_row_data(new_type, this_data, this_size)) { throw std::runtime_error("quantized data validation failed"); }
 
             new_size += this_size;
@@ -879,7 +907,7 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
     size_t new_size = 0;
     bool valid = true;
     auto compute = [&mutex, &counter, &new_size, &valid, new_type, f32_data, new_data, chunk_size,
-            first_row, nrows, nrows_per_expert, n_per_row, row_size, imatrix_for_row] {
+            first_row, nrows, nrows_per_expert, n_per_row, row_size, yaqa_active, quantize_slice] {
         const int64_t nrows_per_chunk = chunk_size / n_per_row;
         size_t local_size = 0;
         while (true) {
@@ -890,13 +918,14 @@ static size_t llama_tensor_quantize_impl(ggml_type new_type,
             }
             const int64_t row        = counter;
             const int64_t row_global = first_row + row;
-            // stop at the expert boundary
-            const int64_t this_nrow  = std::min(std::min(nrows - row, nrows_per_chunk), nrows_per_expert - row_global % nrows_per_expert);
+            // stop at the expert boundary; keep full expert matrix intact when YAQA is active
+            const int64_t max_rows   = yaqa_active ? (nrows - row) : std::min(nrows - row, nrows_per_chunk);
+            const int64_t this_nrow  = std::min(max_rows, nrows_per_expert - row_global % nrows_per_expert);
             counter += this_nrow;
             lock.unlock();
 
             void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
+            size_t this_size = quantize_slice(f32_data + row * n_per_row, this_data, row_global, this_nrow);
             local_size += this_size;
 
             // validate the quantized data
@@ -3389,7 +3418,7 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
 }
 
 // main quantization driver
-static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params) {
+static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params, const llama_model_yaqa_params * yaqa_params = nullptr) {
     llama_ftype ftype = params->ftype;
     int nthread = params->nthread;
     if (nthread <= 0) { nthread = (int)std::thread::hardware_concurrency(); }
@@ -3433,6 +3462,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     std::unordered_map<std::string, std::vector<float>> sdata;
     const std::vector<std::string> * stats_schema = nullptr;
     std::vector<std::string> sschema;
+    std::unordered_map<std::string, const llama_model_yaqa_sketch_data *> yaqa_sketches;
+    const float yaqa_strength = (yaqa_params && yaqa_params->strength > 0.0f) ? yaqa_params->strength : 0.0f;
+    if (yaqa_strength > 0.0f && yaqa_params && yaqa_params->sketches) {
+        for (const llama_model_yaqa_sketch_data * y = yaqa_params->sketches; y->name != nullptr; ++y) {
+            yaqa_sketches.emplace(y->name, y);
+        }
+        LLAMA_LOG_INFO("%s: YAQA adaptive rounding enabled (strength=%.3f, %zu sketches)\n",
+                __func__, yaqa_strength, yaqa_sketches.size());
+    }
     if (params->imatrix) {
         for (const llama_model_imatrix_data * i = params->imatrix; i->name != nullptr; i++) {
             vdata.emplace(i->name, std::vector<float>(i->data, i->data + i->size));
@@ -3607,7 +3645,16 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
 
-        if (params->imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
+        std::unordered_map<std::string, const llama_model_yaqa_sketch_data *> yaqa_sketches;
+    const float yaqa_strength = (yaqa_params && yaqa_params->strength > 0.0f) ? yaqa_params->strength : 0.0f;
+    if (yaqa_strength > 0.0f && yaqa_params && yaqa_params->sketches) {
+        for (const llama_model_yaqa_sketch_data * y = yaqa_params->sketches; y->name != nullptr; ++y) {
+            yaqa_sketches.emplace(y->name, y);
+        }
+        LLAMA_LOG_INFO("%s: YAQA adaptive rounding enabled (strength=%.3f, %zu sketches)\n",
+                __func__, yaqa_strength, yaqa_sketches.size());
+    }
+    if (params->imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
         else if (metadata[i].allows_quantization && metadata[i].requires_imatrix) {
             if (params->dry_run) { will_require_imatrix = true; }
             else {
@@ -3661,7 +3708,16 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     std::unordered_map<std::string, ggml_type> bpw_overrides = {};
     if ((params->target_bpw != -1.0f || params->target_size != -1) && !params->only_copy) {
-        if (params->imatrix) {
+        std::unordered_map<std::string, const llama_model_yaqa_sketch_data *> yaqa_sketches;
+    const float yaqa_strength = (yaqa_params && yaqa_params->strength > 0.0f) ? yaqa_params->strength : 0.0f;
+    if (yaqa_strength > 0.0f && yaqa_params && yaqa_params->sketches) {
+        for (const llama_model_yaqa_sketch_data * y = yaqa_params->sketches; y->name != nullptr; ++y) {
+            yaqa_sketches.emplace(y->name, y);
+        }
+        LLAMA_LOG_INFO("%s: YAQA adaptive rounding enabled (strength=%.3f, %zu sketches)\n",
+                __func__, yaqa_strength, yaqa_sketches.size());
+    }
+    if (params->imatrix) {
             if (params->pure) {
                 LLAMA_LOG_WARN("%s: --target-bpw/--target-size specified with --pure, ignoring --pure\n", __func__);
             }
@@ -3920,7 +3976,25 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
+                    const float * imatrix_mu = nullptr;
+                    if (activations_data) {
+                        auto it_a = activations_data->find(tm.remapped_imatrix_name);
+                        if (it_a != activations_data->end() && it_a->second.size() == (size_t) tensor->ne[0] * tensor->ne[2] * tensor->ne[3]) {
+                            imatrix_mu = it_a->second.data();
+                        }
+                    }
+                    const llama_model_yaqa_sketch_data * yaqa_sketch = nullptr;
+                    if (!yaqa_sketches.empty()) {
+                        auto it_y = yaqa_sketches.find(tm.remapped_imatrix_name);
+                        if (it_y == yaqa_sketches.end()) {
+                            it_y = yaqa_sketches.find(tensor->name);
+                        }
+                        if (it_y != yaqa_sketches.end()) {
+                            yaqa_sketch = it_y->second;
+                        }
+                    }
+
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use, imatrix_mu, yaqa_sketch, yaqa_strength);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
@@ -3993,6 +4067,16 @@ uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, co
     try { llama_model_quantize_impl(fname_inp, fname_out, params); }
     catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
+        return 1;
+    }
+
+    return 0;
+}
+
+uint32_t llama_model_quantize_yaqa(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params, const llama_model_yaqa_params * yaqa_params) {
+    try { llama_model_quantize_impl(fname_inp, fname_out, params, yaqa_params); }
+    catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to quantize with YAQA: %s\n", __func__, err.what());
         return 1;
     }
 

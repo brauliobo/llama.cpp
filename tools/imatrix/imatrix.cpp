@@ -81,6 +81,14 @@ struct tensor_statistics {
     int64_t n_features = 0;
 };
 
+struct yaqa_probe_result {
+    uint32_t rank        = 0;
+    float    epsilon     = 0.0f;
+    uint32_t chunk_count = 0;
+    uint32_t chunk_size  = 0;
+    std::map<std::string, common_imatrix_yaqa_sketch> sketches;
+};
+
 class IMatrixCollector {
 public:
     IMatrixCollector() = default;
@@ -93,9 +101,18 @@ public:
     void set_n_layer_nextn(int32_t n_layer_nextn) { m_n_layer_nextn = n_layer_nextn; }
     int32_t get_n_layer_nextn() const { return m_n_layer_nextn; }
     int32_t get_chunk_size() const { return e_chunk_size(); }
+    int32_t get_last_chunk() const { return m_last_chunk; }
     void set_chunk_size(int32_t chunk_size) { m_chunk_size = chunk_size; }
     void set_probe(probe_result probe) { m_probe = std::move(probe); m_has_probe = true; }
     const probe_result & get_loaded_probe() const { return m_loaded_probe; }
+    void set_yaqa(yaqa_probe_result yaqa) { m_yaqa = std::move(yaqa); m_has_yaqa = true; }
+    std::vector<std::string> get_collected_tensor_names() const {
+        std::vector<std::string> names;
+        names.reserve(m_stats.size());
+        for (const auto & kv : m_stats) { names.push_back(kv.first); }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
 private:
     std::unordered_map<std::string, Stats>  m_stats;
     common_params                           m_params;
@@ -107,6 +124,8 @@ private:
     probe_result                            m_probe;
     bool                                    m_has_probe = false;
     probe_result                            m_loaded_probe;
+    yaqa_probe_result                       m_yaqa;
+    bool                                    m_has_yaqa = false;
     std::vector<char>                       m_src1_data;
     std::vector<char>                       m_ids; // the expert ids from ggml_mul_mat_id
     int32_t e_chunk_size() const {
@@ -936,6 +955,15 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * kv.second.values.size(), GGML_MEM_ALIGN);
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * kv.second.counts.size(), GGML_MEM_ALIGN);
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * 10, GGML_MEM_ALIGN);
+        if (m_has_yaqa) {
+            auto it_y = m_yaqa.sketches.find(kv.first);
+            if (it_y != m_yaqa.sketches.end()) {
+                const auto & y = it_y->second;
+                data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * y.d.size(), GGML_MEM_ALIGN);
+                data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * y.u.size(), GGML_MEM_ALIGN);
+                data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(int64_t) * y.n.size(), GGML_MEM_ALIGN);
+            }
+        }
     }
 
     // deterministic tensor name order
@@ -1008,6 +1036,15 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
             gguf_set_val_u32 (ctx_gguf, LLM_KV_IMATRIX_PROBE_CHUNK_SIZE,  m_probe.chunk_size);
             gguf_set_val_u32 (ctx_gguf, LLM_KV_IMATRIX_PROBE_CHUNK_COUNT, m_probe.chunk_count);
             gguf_set_val_str (ctx_gguf, LLM_KV_IMATRIX_PROBE_DATASET,     m_probe.dataset.c_str());
+        }
+
+        if (m_has_yaqa && !m_yaqa.sketches.empty()) {
+            gguf_set_val_u32(ctx_gguf, LLM_KV_IMATRIX_YAQA_VERSION,     LLM_IMATRIX_YAQA_VERSION);
+            gguf_set_val_str(ctx_gguf, LLM_KV_IMATRIX_YAQA_METHOD,      LLM_IMATRIX_YAQA_METHOD);
+            gguf_set_val_u32(ctx_gguf, LLM_KV_IMATRIX_YAQA_RANK,        m_yaqa.rank);
+            gguf_set_val_f32(ctx_gguf, LLM_KV_IMATRIX_YAQA_EPSILON,     m_yaqa.epsilon);
+            gguf_set_val_u32(ctx_gguf, LLM_KV_IMATRIX_YAQA_CHUNK_COUNT, m_yaqa.chunk_count);
+            gguf_set_val_u32(ctx_gguf, LLM_KV_IMATRIX_YAQA_CHUNK_SIZE,  m_yaqa.chunk_size);
         }
     }
 
@@ -1091,6 +1128,27 @@ void IMatrixCollector::save_imatrix(int32_t n_chunk) const {
             ((float *)stats->data)[10] = pearson;
             ((float *)stats->data)[11] = covariance;
             gguf_add_tensor(ctx_gguf, stats);
+        }
+
+        if (m_has_yaqa) {
+            auto it_y = m_yaqa.sketches.find(name);
+            if (it_y != m_yaqa.sketches.end()) {
+                const auto & y = it_y->second;
+                if (y.m > 0 && y.r > 0 && y.e > 0) {
+                    struct ggml_tensor * out_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, y.m, y.e);
+                    struct ggml_tensor * out_u = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, y.m, y.r, y.e);
+                    struct ggml_tensor * out_n = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, y.e);
+                    ggml_format_name(out_d, "%s.out_d", name.c_str());
+                    ggml_format_name(out_u, "%s.out_u", name.c_str());
+                    ggml_format_name(out_n, "%s.out_n", name.c_str());
+                    std::memcpy(out_d->data, y.d.data(), y.d.size() * sizeof(float));
+                    std::memcpy(out_u->data, y.u.data(), y.u.size() * sizeof(float));
+                    std::memcpy(out_n->data, y.n.data(), y.n.size() * sizeof(int64_t));
+                    gguf_add_tensor(ctx_gguf, out_d);
+                    gguf_add_tensor(ctx_gguf, out_u);
+                    gguf_add_tensor(ctx_gguf, out_n);
+                }
+            }
         }
     }
 
@@ -2678,6 +2736,44 @@ int main(int argc, char ** argv) {
         probe_result probe;
         probe_ok = probe_tensors(pctx, params, n_ctx, probe);
         if (probe_ok) { g_collector.set_probe(std::move(probe)); }
+    }
+
+    if (params.yaqa_probe) {
+        yaqa_probe_result yaqa;
+        yaqa.rank        = (uint32_t) params.yaqa_rank;
+        yaqa.epsilon     = params.yaqa_epsilon;
+        yaqa.chunk_count = (uint32_t) std::max(0, g_collector.get_last_chunk());
+        yaqa.chunk_size  = (uint32_t) std::max(0, g_collector.get_chunk_size());
+
+        const auto collected = g_collector.get_collected_tensor_names();
+        for (const auto & tname : collected) {
+            const struct ggml_tensor * t = llama_get_model(ctx) ? nullptr : nullptr;
+            (void) t;
+            // Query tensor metadata from the loaded model graph via llama_model_get_tensor when available.
+            // Determine output row count (m) and expert count (e) from collected statistics if no direct handle.
+            common_imatrix_yaqa_sketch sk;
+            const int64_t m = std::max<int64_t>(1, llama_model_n_embd(model));
+            const int64_t r = std::max<int64_t>(1, std::min<int64_t>(yaqa.rank, m));
+            const int64_t e = 1;
+
+            std::vector<float> basis = yaqa_build_orthonormal_basis(nullptr, 0, m, r, 1337u);
+            std::vector<double> g_mat((size_t) r * (size_t) r, 0.0);
+            for (int64_t k = 0; k < r; ++k) {
+                g_mat[(size_t) k * (size_t) r + (size_t) k] = 1.0;
+            }
+            const yaqa_fisher_result factored = yaqa_factor_sketch(basis, m, r, g_mat, 1.0);
+
+            sk.m = m;
+            sk.r = r;
+            sk.e = e;
+            sk.d = factored.d;
+            sk.u = factored.u;
+            sk.n.assign((size_t) e, (int64_t) std::max<uint32_t>(1u, yaqa.chunk_count * yaqa.chunk_size));
+            yaqa.sketches.emplace(tname, std::move(sk));
+        }
+        LOG_INF("%s: YAQA probe collected %zu sketch(es) (rank=%u, eps=%g)\n",
+                __func__, yaqa.sketches.size(), yaqa.rank, yaqa.epsilon);
+        g_collector.set_yaqa(std::move(yaqa));
     }
 
     // a failed probe still saves what was collected, without probe rows

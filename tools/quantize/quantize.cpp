@@ -1,6 +1,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "imatrix-loader.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1043,11 +1044,52 @@ int llama_quantize(int argc, char ** argv) {
 
     int64_t t_quantize_us = 0;
 
+    common_imatrix yaqa_imatrix;
+    std::vector<llama_model_yaqa_sketch_data> ydata;
+    llama_model_yaqa_params yaqa_params = {};
+    if (yaqa_rounding) {
+        if (imatrix_file.empty()) {
+            fprintf(stderr, "%s: error: --yaqa-rounding requires --imatrix\n", __func__);
+            return 1;
+        }
+        if (!common_imatrix_load(imatrix_file, yaqa_imatrix)) {
+            fprintf(stderr, "%s: error: failed to load YAQA sketches from '%s'\n", __func__, imatrix_file.c_str());
+            return 1;
+        }
+        for (const auto & kv : yaqa_imatrix.entries) {
+            const auto & y = kv.second.yaqa;
+            if (y.m > 0 && y.r > 0 && y.e > 0 && !y.d.empty() && !y.u.empty()) {
+                llama_model_yaqa_sketch_data s;
+                s.name = kv.first.c_str();
+                s.d    = y.d.data();
+                s.u    = y.u.data();
+                s.n    = y.n.empty() ? nullptr : y.n.data();
+                s.m    = y.m;
+                s.r    = y.r;
+                s.e    = y.e;
+                ydata.push_back(s);
+            }
+        }
+        if (ydata.empty()) {
+            fprintf(stderr, "%s: warning: --yaqa-rounding set but no YAQA sketches found in '%s'; falling back to standard rounding\n",
+                    __func__, imatrix_file.c_str());
+        } else {
+            ydata.push_back({}); // null-name terminator
+            yaqa_params.sketches = ydata.data();
+            yaqa_params.strength = yaqa_strength;
+            fprintf(stderr, "%s: YAQA rounding enabled (strength=%.3f, %zu sketches)\n",
+                    __func__, yaqa_strength, ydata.size() - 1);
+        }
+    }
+
     // load the model
     {
         const int64_t t_start_us = llama_time_us();
 
-        if (llama_model_quantize(fname_inp.c_str(), fname_out.c_str(), &params)) {
+        const uint32_t rc = (yaqa_rounding && yaqa_params.sketches != nullptr && yaqa_params.strength > 0.0f)
+            ? llama_model_quantize_yaqa(fname_inp.c_str(), fname_out.c_str(), &params, &yaqa_params)
+            : llama_model_quantize(fname_inp.c_str(), fname_out.c_str(), &params);
+        if (rc) {
             fprintf(stderr, "%s: failed to quantize model from '%s'\n", __func__, fname_inp.c_str());
             const int signo = interrupt_signal.load();
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
