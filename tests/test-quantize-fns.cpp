@@ -341,6 +341,7 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_TQ2_0   ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_0    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_PTQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_E8P_2   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -368,6 +369,8 @@ static int test_vec_dot_q(bool verbose) {
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
                 : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PTQ1_0
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
+                : type == GGML_TYPE_E8P_2
+                ? 0.08f
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
                 : MAX_DOT_PRODUCT_ERROR;
@@ -489,6 +492,108 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+static int test_e8p_2_contract(bool verbose) {
+    static_assert(GGML_TYPE_E8P_2 == 146, "published E8P_2 tensor type");
+    static_assert(GGML_TYPE_COUNT == 147, "published GGML_TYPE_COUNT");
+    static_assert(GGML_FTYPE_MOSTLY_E8P_2 == 146, "published E8P_2 ftype");
+
+    const auto * qfns = ggml_get_type_traits(GGML_TYPE_E8P_2);
+    const int64_t qk = ggml_blck_size(GGML_TYPE_E8P_2);
+    const size_t tsz = ggml_type_size(GGML_TYPE_E8P_2);
+    int failed = 0;
+
+    if (qk != 128 || tsz != 34) {
+        printf("e8p_2 layout: got blck_size=%lld type_size=%zu, expected 128/34\n", (long long) qk, tsz);
+        return 1;
+    }
+
+    // Golden decode vectors (4 * decoded at d = 1)
+    struct golden_case {
+        uint16_t code;
+        int8_t expected[8];
+    };
+    const golden_case goldens[] = {
+        { 0x0000, {  3,  3,  3,  3,  3,  3,  3,  3 } },
+        { 0x0001, {  1,  1,  1,  1,  1,  1,  1,  1 } },
+        { 0x0002, { -3,  1, -3,  1,  1,  1,  1,  1 } },
+        { 0x0100, {  3,  3,  3,  3,  3,  3,  3, -5 } },
+        { 0x1234, { -3, -3,  1, -3, -7,  1,  1,  5 } },
+        { 0xe300, {  7,  3,  3,  3,  7,  7,  7, -5 } },
+        { 0xffff, { -5, -5, -1, -1, -5, -5, -5,  3 } },
+    };
+
+    for (const auto & g : goldens) {
+        std::vector<uint8_t> blk(tsz, 0);
+        const uint16_t d_bits = ggml_fp32_to_fp16(1.0f);
+        memcpy(blk.data(), &d_bits, sizeof(d_bits));
+        memcpy(blk.data() + sizeof(d_bits), &g.code, sizeof(g.code));
+        std::vector<float> out(qk, 0.0f);
+        qfns->to_float(blk.data(), out.data(), qk);
+        for (int i = 0; i < 8; i++) {
+            const float exp = 0.25f * (float) g.expected[i];
+            if (out[i] != exp) {
+                printf("e8p_2 golden 0x%04x[%d]: got %f, expected %f\n", g.code, i, out[i], exp);
+                failed = 1;
+            }
+        }
+    }
+
+    // Zero block canonical representation
+    {
+        std::vector<float> zeros(qk, 0.0f);
+        std::vector<uint8_t> blk(tsz, 0xff);
+        qfns->from_float_ref(zeros.data(), blk.data(), qk);
+        for (size_t i = 0; i < tsz; i++) {
+            if (blk[i] != 0) {
+                printf("e8p_2 zero block byte %zu is %u\n", i, blk[i]);
+                failed = 1;
+                break;
+            }
+        }
+    }
+
+    // Gaussian NMSE <= 0.090 over 2048 blocks (262144 weights)
+    {
+        const int n_blocks = 2048;
+        const int64_t n = (int64_t) n_blocks * qk;
+        std::vector<float> x(n), y(n);
+        std::vector<uint8_t> q(n_blocks * tsz);
+        // Deterministic Box-Muller LCG
+        uint64_t rng = 42;
+        auto next_u = [&]() -> double {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            return ((double) (rng >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+        };
+        for (int64_t i = 0; i < n; i += 2) {
+            const double u1 = next_u();
+            const double u2 = next_u();
+            const double r = sqrt(-2.0 * log(u1));
+            x[i]     = (float) (r * cos(2.0 * M_PI * u2));
+            x[i + 1] = (float) (r * sin(2.0 * M_PI * u2));
+        }
+        qfns->from_float_ref(x.data(), q.data(), n);
+        qfns->to_float(q.data(), y.data(), n);
+        double sse = 0.0, energy = 0.0;
+        for (int64_t i = 0; i < n; i++) {
+            const double diff = (double) x[i] - (double) y[i];
+            sse += diff * diff;
+            energy += (double) x[i] * (double) x[i];
+        }
+        const double nmse = sse / energy;
+        if (verbose || nmse > 0.090) {
+            printf("e8p_2 Gaussian NMSE:                 %s (%.6f, limit 0.090)\n", RESULT_STR[nmse > 0.090], nmse);
+        }
+        if (nmse > 0.090) {
+            failed = 1;
+        }
+    }
+
+    if (failed || verbose) {
+        printf("e8p_2 contract test:                 %s\n", RESULT_STR[failed]);
+    }
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -513,6 +618,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_e8p_2_contract(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

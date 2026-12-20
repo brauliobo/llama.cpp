@@ -199,6 +199,7 @@ add_library(ggml-base
             ggml-threading.cpp
             ggml-threading.h
             ggml-quants.c
+            ggml-quants-e8p.cpp
             ggml-quants.h
             gguf.cpp)
 

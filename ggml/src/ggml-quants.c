@@ -2598,6 +2598,21 @@ size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
+void dequantize_row_e8p_2(const block_e8p_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_E8P == 0);
+    const int64_t nb = k / QK_E8P;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d) * 0.25f;
+        for (int g = 0; g < QK_E8P / 8; g++) {
+            int8_t q4[8];
+            ggml_e8p_decode_q4(x[i].qs[g], q4);
+            for (int j = 0; j < 8; j++) {
+                y[i * QK_E8P + g * 8 + j] = d * (float) q4[j];
+            }
+        }
+    }
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5811,6 +5826,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_PTQ1_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_ptq1_0, data, nb);
+            } break;
+        case GGML_TYPE_E8P_2:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_e8p_2, data, nb);
             } break;
         case GGML_TYPE_IQ1_S:
             {
