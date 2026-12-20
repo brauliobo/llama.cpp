@@ -3389,7 +3389,37 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
 }
 
 // main quantization driver
-static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params) {
+static bool parse_moe_expert_tensor_name(const std::string & name, int & layer_out, std::string & kind_out) {
+    if (name.rfind("blk.", 0) != 0) {
+        return false;
+    }
+    const size_t dot1 = name.find('.', 4);
+    if (dot1 == std::string::npos || dot1 == 4) {
+        return false;
+    }
+    const std::string layer_str = name.substr(4, dot1 - 4);
+    for (char c : layer_str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    const int layer = std::stoi(layer_str);
+    const std::string rest = name.substr(dot1 + 1);
+    const std::string suffix = ".weight";
+    if (rest.size() <= suffix.size() || rest.compare(rest.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return false;
+    }
+    const std::string kind = rest.substr(0, rest.size() - suffix.size());
+    if (kind != "ffn_gate_exps" && kind != "ffn_up_exps" &&
+        kind != "ffn_gate_up_exps" && kind != "ffn_down_exps") {
+        return false;
+    }
+    layer_out = layer;
+    kind_out = kind;
+    return true;
+}
+
+static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params, const llama_moe_expert_mixed_options * moe_opts = nullptr) {
     llama_ftype ftype = params->ftype;
     int nthread = params->nthread;
     if (nthread <= 0) { nthread = (int)std::thread::hardware_concurrency(); }
@@ -3779,11 +3809,312 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         ::zeros(fout, meta_size);
     };
 
+    // Plan P1 per-expert mixed precision tiers when requested.
+    struct moe_tier_tensor_plan {
+        std::string name;
+        ggml_type type = GGML_TYPE_COUNT;
+        size_t src_tensor_idx = 0; // index into tensors/metadata
+        std::vector<int32_t> members; // ascending global expert IDs
+        bool is_tier_map = false;
+        int64_t n_expert = 0;
+    };
+    struct moe_layer_plan {
+        int layer = -1;
+        int64_t n_expert = 0;
+        std::vector<size_t> src_indices;
+        std::vector<ggml_type> tier_types;
+        std::vector<std::vector<int32_t>> tier_members;
+    };
+
+    const bool do_moe_mixed = (moe_opts != nullptr && moe_opts->budget_bytes > 0 && !params->only_copy && !params->dry_run);
+    std::unordered_set<size_t> moe_skip_src_indices;
+    std::vector<moe_tier_tensor_plan> moe_tier_outputs;
+    std::vector<ggml_tensor *> moe_tier_ggml_tensors;
+    ggml_context * moe_meta_ctx = nullptr;
+    auto free_moe_meta_ctx = [&]() {
+        if (moe_meta_ctx != nullptr) {
+            ggml_free(moe_meta_ctx);
+            moe_meta_ctx = nullptr;
+        }
+    };
+
+    if (do_moe_mixed) {
+        if (n_split > 1) {
+            throw std::runtime_error("MoE per-expert mixed precision does not support --keep-split yet");
+        }
+        if (moe_opts->tiers.empty()) {
+            throw std::runtime_error("MoE per-expert mixed precision requires at least one candidate tier type");
+        }
+
+        std::map<int, std::vector<size_t>> layer_src_indices;
+        std::map<int, int64_t> layer_n_expert;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            ggml_tensor * t = tensors[i]->tensor;
+            if (t->ne[2] <= 1 || t->ne[3] != 1) {
+                continue;
+            }
+            int layer = -1;
+            std::string kind;
+            if (!parse_moe_expert_tensor_name(metadata[i].name, layer, kind)) {
+                continue;
+            }
+            layer_src_indices[layer].push_back(i);
+            if (layer_n_expert.count(layer) == 0) {
+                layer_n_expert[layer] = t->ne[2];
+            } else if (layer_n_expert[layer] != t->ne[2]) {
+                throw std::runtime_error(format("layer %d has inconsistent expert counts across tensors", layer));
+            }
+        }
+
+        if (!layer_src_indices.empty()) {
+            // Filter candidate tier types to those supported by all MoE expert tensor row lengths.
+            std::vector<ggml_type> valid_tiers;
+            for (ggml_type t : moe_opts->tiers) {
+                bool ok = true;
+                for (const auto & kv : layer_src_indices) {
+                    for (size_t si : kv.second) {
+                        if (!llama_quant_type_supports_expert_tier(t, tensors[si]->tensor->ne[0])) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        break;
+                    }
+                }
+                if (ok) {
+                    valid_tiers.push_back(t);
+                }
+            }
+            if (valid_tiers.empty()) {
+                throw std::runtime_error("no candidate MoE expert tier type is compatible with the model dimensions");
+            }
+
+            // Build per-expert allocation items across MoE layers.
+            std::vector<llama_quant_expert_item> items;
+            std::vector<int> item_layers;
+            for (const auto & kv : layer_src_indices) {
+                const int layer = kv.first;
+                const int64_t n_expert = layer_n_expert[layer];
+                const auto & sidxs = kv.second;
+
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    llama_quant_expert_item it;
+                    it.layer = layer;
+                    it.expert = (int32_t) e;
+                    it.types = valid_tiers;
+                    it.bytes.resize(valid_tiers.size(), 0);
+                    it.errors.resize(valid_tiers.size(), 0.0);
+
+                    double total_imp = 0.0;
+                    bool any_observed = false;
+                    for (size_t si : sidxs) {
+                        const ggml_tensor * t = tensors[si]->tensor;
+                        const std::string & tname = metadata[si].name;
+                        const int64_t n_per_row = t->ne[0];
+                        const int64_t nrows = t->ne[1];
+
+                        double imp = 0.0;
+                        bool obs = false;
+                        auto cit = moe_opts->imatrix_counts.find(tname);
+                        if (cit != moe_opts->imatrix_counts.end() && cit->second.size() == (size_t) n_expert) {
+                            const float c = cit->second[(size_t) e];
+                            if (std::isfinite(c) && c > 0.0f) {
+                                imp = (double) c;
+                                obs = true;
+                            }
+                        }
+                        if (!obs && values_data != nullptr) {
+                            auto vit = values_data->find(metadata[si].remapped_imatrix_name);
+                            if (vit != values_data->end() && vit->second.size() == (size_t) (n_per_row * n_expert)) {
+                                double sum = 0.0;
+                                const float * slice = vit->second.data() + e * n_per_row;
+                                for (int64_t j = 0; j < n_per_row; ++j) {
+                                    sum += (double) std::fabs(slice[j]);
+                                }
+                                if (sum > 0.0) {
+                                    imp = sum / (double) n_per_row;
+                                    obs = true;
+                                }
+                            }
+                        }
+                        if (obs) {
+                            any_observed = true;
+                        }
+                        total_imp += imp;
+
+                        for (size_t k = 0; k < valid_tiers.size(); ++k) {
+                            const size_t rsz = ggml_row_size(valid_tiers[k], n_per_row);
+                            it.bytes[k] += (int64_t) (nrows * rsz);
+                            const double bpw = 8.0 * (double) rsz / (double) n_per_row;
+                            const double weight = obs ? std::max(imp, 1e-6) : 0.0;
+                            it.errors[k] += weight * std::pow(2.0, -2.0 * bpw);
+                        }
+                    }
+                    it.observed = any_observed && total_imp > 0.0;
+                    items.push_back(std::move(it));
+                    item_layers.push_back(layer);
+                }
+            }
+
+            // Solve budget globally or per layer.
+            std::vector<size_t> selected(items.size(), 0);
+            if (moe_opts->scope == LLAMA_MOE_EXPERT_SCOPE_GLOBAL) {
+                selected = llama_quant_solve_expert_budget(items, moe_opts->budget_bytes);
+            } else {
+                const size_t n_moe_layers = layer_src_indices.size();
+                const int64_t base_budget = moe_opts->budget_bytes / (int64_t) n_moe_layers;
+                int64_t rem = moe_opts->budget_bytes % (int64_t) n_moe_layers;
+                size_t offset = 0;
+                for (const auto & kv : layer_src_indices) {
+                    const size_t count = (size_t) layer_n_expert[kv.first];
+                    std::vector<llama_quant_expert_item> sub(items.begin() + offset, items.begin() + offset + count);
+                    const int64_t layer_budget = base_budget + (rem > 0 ? 1 : 0);
+                    if (rem > 0) {
+                        --rem;
+                    }
+                    auto sub_sel = llama_quant_solve_expert_budget(sub, layer_budget);
+                    for (size_t j = 0; j < count; ++j) {
+                        selected[offset + j] = sub_sel[j];
+                    }
+                    offset += count;
+                }
+            }
+
+            // Build per-layer tier partition plans.
+            const uint32_t n_layer_all = model->hparams.n_layer_all > 0 ? model->hparams.n_layer_all : model->hparams.n_layer();
+            std::vector<uint32_t> tier_counts(n_layer_all, 0);
+            std::vector<moe_layer_plan> layer_plans;
+            size_t item_offset = 0;
+            for (const auto & kv : layer_src_indices) {
+                const int layer = kv.first;
+                const int64_t n_expert = layer_n_expert[layer];
+                std::map<ggml_type, std::vector<int32_t>> groups;
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    const ggml_type chosen_type = valid_tiers[selected[item_offset + (size_t) e]];
+                    groups[chosen_type].push_back((int32_t) e);
+                }
+                item_offset += (size_t) n_expert;
+
+                if (groups.size() <= 1) {
+                    // Single uniform precision for this layer.
+                    const ggml_type only_type = groups.begin()->first;
+                    for (size_t si : kv.second) {
+                        metadata[si].target_type = only_type;
+                        metadata[si].requires_imatrix = tensor_requires_imatrix(metadata[si].name.c_str(), only_type, ftype);
+                    }
+                    if (layer >= 0 && (uint32_t) layer < tier_counts.size()) {
+                        tier_counts[layer] = 0;
+                    }
+                    continue;
+                }
+
+                moe_layer_plan lp;
+                lp.layer = layer;
+                lp.n_expert = n_expert;
+                lp.src_indices = kv.second;
+                for (const auto & g : groups) {
+                    lp.tier_types.push_back(g.first);
+                    lp.tier_members.push_back(g.second);
+                }
+                if (layer >= 0 && (uint32_t) layer < tier_counts.size()) {
+                    tier_counts[layer] = (uint32_t) lp.tier_types.size();
+                }
+                for (size_t si : kv.second) {
+                    moe_skip_src_indices.insert(si);
+                }
+                layer_plans.push_back(std::move(lp));
+            }
+
+            // Emit metadata into output GGUF.
+            gguf_set_val_u32(ctx_outs[0].get(), ml.llm_kv(LLM_KV_EXPERT_TIER_VERSION).c_str(), 1);
+            gguf_set_arr_data(ctx_outs[0].get(), ml.llm_kv(LLM_KV_EXPERT_TIER_COUNT).c_str(),
+                              GGUF_TYPE_UINT32, tier_counts.data(), tier_counts.size());
+
+            // Rebuild ctx_outs[0] tensor list without skipped unsplit tensors, and append tier tensors.
+            if (!moe_skip_src_indices.empty()) {
+                size_t n_new_tensors = 0;
+                for (const auto & lp : layer_plans) {
+                    n_new_tensors += lp.tier_types.size() * (lp.src_indices.size() + 1);
+                }
+                struct ggml_init_params gp = {
+                    /* .mem_size   = */ ggml_tensor_overhead() * (n_new_tensors + 4),
+                    /* .mem_buffer = */ nullptr,
+                    /* .no_alloc   = */ true,
+                };
+                moe_meta_ctx = ggml_init(gp);
+                if (!moe_meta_ctx) {
+                    throw std::runtime_error("failed to allocate ggml context for MoE tier tensors");
+                }
+
+                // Rebuild ctx_outs[0] without skipped unsplit tensors, then append tier tensors.
+                gguf_context_ptr rebuilt { gguf_init_empty() };
+                gguf_set_kv(rebuilt.get(), ctx_outs[0].get());
+                for (size_t i = 0; i < tensors.size(); ++i) {
+                    if (moe_skip_src_indices.count(i)) {
+                        continue;
+                    }
+                    gguf_add_tensor(rebuilt.get(), tensors[i]->tensor);
+                }
+                ctx_outs[0] = std::move(rebuilt);
+
+                for (const auto & lp : layer_plans) {
+                    for (size_t t = 0; t < lp.tier_types.size(); ++t) {
+                        const ggml_type ttype = lp.tier_types[t];
+                        const auto & members = lp.tier_members[t];
+                        const int64_t ne_t = (int64_t) members.size();
+
+                        for (size_t si : lp.src_indices) {
+                            const ggml_tensor * src = tensors[si]->tensor;
+                            int parsed_layer = -1;
+                            std::string kind;
+                            parse_moe_expert_tensor_name(metadata[si].name, parsed_layer, kind);
+                            const std::string tname = format("blk.%d.%s.t%zu.weight", lp.layer, kind.c_str(), t);
+
+                            ggml_tensor * nt = ggml_new_tensor_3d(moe_meta_ctx, ttype, src->ne[0], src->ne[1], ne_t);
+                            ggml_set_name(nt, tname.c_str());
+                            gguf_add_tensor(ctx_outs[0].get(), nt);
+                            moe_tier_ggml_tensors.push_back(nt);
+
+                            moe_tier_tensor_plan outp;
+                            outp.name = tname;
+                            outp.type = ttype;
+                            outp.src_tensor_idx = si;
+                            outp.members = members;
+                            outp.is_tier_map = false;
+                            outp.n_expert = lp.n_expert;
+                            moe_tier_outputs.push_back(std::move(outp));
+                        }
+
+                        // Emit tier map tensor blk.L.ffn_exps_tier_map.tT ([1, E], I32).
+                        const std::string mname = format("blk.%d.ffn_exps_tier_map.t%zu", lp.layer, t);
+                        ggml_tensor * mt = ggml_new_tensor_2d(moe_meta_ctx, GGML_TYPE_I32, 1, lp.n_expert);
+                        ggml_set_name(mt, mname.c_str());
+                        gguf_add_tensor(ctx_outs[0].get(), mt);
+                        moe_tier_ggml_tensors.push_back(mt);
+
+                        moe_tier_tensor_plan outp;
+                        outp.name = mname;
+                        outp.type = GGML_TYPE_I32;
+                        outp.src_tensor_idx = 0;
+                        outp.members = members;
+                        outp.is_tier_map = true;
+                        outp.n_expert = lp.n_expert;
+                        moe_tier_outputs.push_back(std::move(outp));
+                    }
+                }
+            }
+        }
+    }
+
     // no output file for --dry-run
     if (!params->dry_run) { new_ofstream(0); }
 
     // main loop: iterate over all weights
     for (size_t i = 0; i < tensors.size(); ++i) {
+        if (moe_skip_src_indices.count(i)) {
+            continue;
+        }
         if (params->abort_callback && params->abort_callback(params->abort_callback_data)) { throw std::runtime_error("interrupted"); }
         const auto & weight = *tensors[i];
         const auto & tm = metadata[i];
@@ -3942,6 +4273,116 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
+    // Write planned P1 per-expert mixed-precision tier tensors and maps.
+    if (!params->dry_run && !moe_tier_outputs.empty()) {
+        for (const auto & outp : moe_tier_outputs) {
+            if (params->abort_callback && params->abort_callback(params->abort_callback_data)) {
+                free_moe_meta_ctx();
+                throw std::runtime_error("interrupted");
+            }
+
+            if (outp.is_tier_map) {
+                std::vector<int32_t> map_data((size_t) outp.n_expert, -1);
+                for (size_t s = 0; s < outp.members.size(); ++s) {
+                    const int32_t e = outp.members[s];
+                    GGML_ASSERT(e >= 0 && e < outp.n_expert);
+                    map_data[(size_t) e] = (int32_t) s;
+                }
+                const size_t new_size = map_data.size() * sizeof(int32_t);
+                fout.write((const char *) map_data.data(), new_size);
+                total_size_new += new_size;
+                GGML_ASSERT(gguf_get_tensor_size(ctx_outs[cur_split].get(), gguf_find_tensor(ctx_outs[cur_split].get(), outp.name.c_str())) == new_size);
+                zeros(fout, GGML_PAD(new_size, align) - new_size);
+                continue;
+            }
+
+            const auto & weight = *tensors[outp.src_tensor_idx];
+            const auto & tm = metadata[outp.src_tensor_idx];
+            ggml_tensor * tensor = weight.tensor;
+
+            const int64_t n_per_row = tensor->ne[0];
+            const int64_t nrows_per_expert = tensor->ne[1];
+            const size_t row_size_src = ggml_row_size(tensor->type, n_per_row);
+            const size_t row_size_dst = ggml_row_size(outp.type, n_per_row);
+            const size_t expert_src_bytes = (size_t) nrows_per_expert * row_size_src;
+            const size_t expert_dst_bytes = (size_t) nrows_per_expert * row_size_dst;
+
+            const float * imatrix = nullptr;
+            if (values_data != nullptr) {
+                auto it = values_data->find(tm.remapped_imatrix_name);
+                if (it != values_data->end() && it->second.size() == (size_t) tensor->ne[0] * (size_t) tensor->ne[2] * (size_t) tensor->ne[3]) {
+                    imatrix = it->second.data();
+                }
+            }
+
+            if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
+                free_moe_meta_ctx();
+                throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
+            }
+
+            static constexpr int64_t min_chunk_size = 32 * 512;
+            const int64_t chunk_size = (n_per_row >= min_chunk_size ? n_per_row : n_per_row * ((min_chunk_size + n_per_row - 1) / n_per_row));
+
+            if (!ml.use_mmap && read_data.size() < expert_src_bytes) {
+                read_data.resize(expert_src_bytes);
+            }
+            if (work.size() < expert_dst_bytes) {
+                work.resize(expert_dst_bytes);
+            }
+            const size_t nelements_exp = (size_t) nrows_per_expert * (size_t) n_per_row;
+            if (tensor->type != GGML_TYPE_F32 && f32_conv_buf.size() < nelements_exp) {
+                f32_conv_buf.resize(nelements_exp);
+            }
+
+            size_t new_size = 0;
+            for (size_t s = 0; s < outp.members.size(); ++s) {
+                const int32_t e = outp.members[s];
+                const size_t offs = (size_t) e * expert_src_bytes;
+                const void * src = ml.load_data_range(weight, offs, expert_src_bytes, read_data.data());
+
+                if (tensor->type == outp.type) {
+                    fout.write((const char *) src, expert_src_bytes);
+                    new_size += expert_src_bytes;
+                    continue;
+                }
+
+                const float * f32_data = nullptr;
+                if (tensor->type == GGML_TYPE_F32) {
+                    f32_data = (const float *) src;
+                } else {
+                    llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, (int64_t) nelements_exp, nthread);
+                    f32_data = (const float *) f32_conv_buf.data();
+                }
+
+                // Always index imatrix by global expert ID e, never by tier-local slot s.
+                const float * imatrix_exp = imatrix ? (imatrix + (size_t) e * (size_t) n_per_row) : nullptr;
+                const int64_t nchunk = ((int64_t) nelements_exp + chunk_size - 1) / chunk_size;
+                const int64_t nthread_use = nthread > 1 ? std::max((int64_t) 1, std::min((int64_t) nthread, nchunk)) : 1;
+
+                const size_t size_cur = llama_tensor_quantize_impl(
+                    outp.type, f32_data, work.data(), chunk_size,
+                    /*ir=*/ 0, nrows_per_expert, nrows_per_expert, n_per_row,
+                    imatrix_exp, workers, nthread_use);
+
+                fout.write((const char *) work.data(), size_cur);
+                new_size += size_cur;
+            }
+
+            total_size_org += outp.members.size() * expert_src_bytes;
+            total_size_new += new_size;
+            GGML_ASSERT(gguf_get_tensor_size(ctx_outs[cur_split].get(), gguf_find_tensor(ctx_outs[cur_split].get(), outp.name.c_str())) == new_size);
+            zeros(fout, GGML_PAD(new_size, align) - new_size);
+        }
+
+        if (ml.use_mmap) {
+            for (size_t si : moe_skip_src_indices) {
+                ml.unmap_weight(*tensors[si]);
+            }
+        }
+    }
+
+    free_moe_meta_ctx();
+
     if (!params->dry_run) { close_ofstream(); }
 
     LLAMA_LOG_INFO("%s: model size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_org/1024.0/1024.0, total_size_org*8.0/ml.n_elements);
@@ -3993,6 +4434,20 @@ uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, co
     try { llama_model_quantize_impl(fname_inp, fname_out, params); }
     catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
+        return 1;
+    }
+
+    return 0;
+}
+
+uint32_t llama_model_quantize_moe_mixed(
+        const char * fname_inp,
+        const char * fname_out,
+        const llama_model_quantize_params * params,
+        const llama_moe_expert_mixed_options * moe_opts) {
+    try { llama_model_quantize_impl(fname_inp, fname_out, params, moe_opts); }
+    catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to quantize MoE mixed precision: %s\n", __func__, err.what());
         return 1;
     }
 

@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
 
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 static void require(bool cond, const char * msg) {
@@ -163,12 +165,198 @@ static void test_masked_tier_parity(int64_t n_tokens) {
     ggml_free(ctx);
 }
 
+static void add_f32_tensor(
+        struct gguf_context * gguf,
+        struct ggml_context * ggml_ctx,
+        const char * name,
+        int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1,
+        float scale = 0.05f) {
+    struct ggml_tensor * t = nullptr;
+    if (ne2 > 1) {
+        t = ggml_new_tensor_3d(ggml_ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+    } else if (ne1 > 1) {
+        t = ggml_new_tensor_2d(ggml_ctx, GGML_TYPE_F32, ne0, ne1);
+    } else {
+        t = ggml_new_tensor_1d(ggml_ctx, GGML_TYPE_F32, ne0);
+    }
+    ggml_set_name(t, name);
+    std::vector<float> buf((size_t) ggml_nelements(t));
+    if (ne1 == 1 && ne2 == 1 && std::string(name).find("norm") != std::string::npos) {
+        std::fill(buf.begin(), buf.end(), 1.0f);
+    } else {
+        fill_deterministic(buf, scale);
+    }
+    std::memcpy(t->data, buf.data(), buf.size() * sizeof(float));
+    gguf_add_tensor(gguf, t);
+}
+
+static void test_end_to_end_quantize_and_decode() {
+    const std::string inp_path = "/tmp/test-moe-mixed-src.gguf";
+    const std::string out_path = "/tmp/test-moe-mixed-q.gguf";
+
+    const uint32_t n_vocab = 32;
+    const uint32_t n_embd = 64;
+    const uint32_t n_ff = 64;
+    const uint32_t n_layer = 1;
+    const uint32_t n_head = 4;
+    const uint32_t n_head_kv = 2;
+    const uint32_t head_dim = 16;
+    const uint32_t n_expert = 4;
+    const uint32_t n_expert_used = 2;
+
+    // 1. Write synthetic F32 qwen3moe GGUF fixture.
+    {
+        struct gguf_context * gguf = gguf_init_empty();
+        struct ggml_init_params gp = { 32 * 1024 * 1024, nullptr, false };
+        struct ggml_context * ctx = ggml_init(gp);
+
+        gguf_set_val_str(gguf, "general.architecture", "qwen3moe");
+        gguf_set_val_u32(gguf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+        gguf_set_val_u32(gguf, "qwen3moe.context_length", 64);
+        gguf_set_val_u32(gguf, "qwen3moe.embedding_length", n_embd);
+        gguf_set_val_u32(gguf, "qwen3moe.block_count", n_layer);
+        gguf_set_val_u32(gguf, "qwen3moe.feed_forward_length", n_ff);
+        gguf_set_val_u32(gguf, "qwen3moe.expert_feed_forward_length", n_ff);
+        gguf_set_val_u32(gguf, "qwen3moe.expert_count", n_expert);
+        gguf_set_val_u32(gguf, "qwen3moe.expert_used_count", n_expert_used);
+        gguf_set_val_u32(gguf, "qwen3moe.attention.head_count", n_head);
+        gguf_set_val_u32(gguf, "qwen3moe.attention.head_count_kv", n_head_kv);
+        gguf_set_val_u32(gguf, "qwen3moe.attention.key_length", head_dim);
+        gguf_set_val_u32(gguf, "qwen3moe.attention.value_length", head_dim);
+        gguf_set_val_f32(gguf, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+        gguf_set_val_f32(gguf, "qwen3moe.rope.freq_base", 10000.0f);
+
+        // Minimal tokenizer metadata so llama_model_load_from_file succeeds.
+        std::vector<std::string> tokens(n_vocab);
+        std::vector<const char *> tok_ptrs(n_vocab);
+        std::vector<int32_t> tok_types(n_vocab, 1);
+        for (uint32_t i = 0; i < n_vocab; ++i) {
+            tokens[i] = "t" + std::to_string(i);
+            tok_ptrs[i] = tokens[i].c_str();
+        }
+        gguf_set_val_str(gguf, "tokenizer.ggml.model", "gpt2");
+        gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
+        gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), n_vocab);
+        const char * empty_merge = "t0 t1";
+        gguf_set_arr_str(gguf, "tokenizer.ggml.merges", &empty_merge, 1);
+        gguf_set_val_u32(gguf, "tokenizer.ggml.bos_token_id", 0);
+        gguf_set_val_u32(gguf, "tokenizer.ggml.eos_token_id", 1);
+
+        // Tensors
+        add_f32_tensor(gguf, ctx, "token_embd.weight", n_embd, n_vocab);
+        add_f32_tensor(gguf, ctx, "output_norm.weight", n_embd);
+        add_f32_tensor(gguf, ctx, "output.weight", n_embd, n_vocab);
+
+        add_f32_tensor(gguf, ctx, "blk.0.attn_norm.weight", n_embd);
+        add_f32_tensor(gguf, ctx, "blk.0.attn_q.weight", n_embd, n_head * head_dim);
+        add_f32_tensor(gguf, ctx, "blk.0.attn_k.weight", n_embd, n_head_kv * head_dim);
+        add_f32_tensor(gguf, ctx, "blk.0.attn_v.weight", n_embd, n_head_kv * head_dim);
+        add_f32_tensor(gguf, ctx, "blk.0.attn_output.weight", n_head * head_dim, n_embd);
+        add_f32_tensor(gguf, ctx, "blk.0.attn_q_norm.weight", head_dim);
+        add_f32_tensor(gguf, ctx, "blk.0.attn_k_norm.weight", head_dim);
+        add_f32_tensor(gguf, ctx, "blk.0.ffn_norm.weight", n_embd);
+        add_f32_tensor(gguf, ctx, "blk.0.ffn_gate_inp.weight", n_embd, n_expert);
+        add_f32_tensor(gguf, ctx, "blk.0.ffn_gate_exps.weight", n_embd, n_ff, n_expert);
+        add_f32_tensor(gguf, ctx, "blk.0.ffn_up_exps.weight", n_embd, n_ff, n_expert);
+        add_f32_tensor(gguf, ctx, "blk.0.ffn_down_exps.weight", n_ff, n_embd, n_expert);
+
+        require(gguf_write_to_file(gguf, inp_path.c_str(), false), "write synthetic qwen3moe GGUF");
+        gguf_free(gguf);
+        ggml_free(ctx);
+    }
+
+    // 2. Quantize with two tiers (Q4_0 and Q8_0) so experts split across tiers.
+    const size_t q4_exp_bytes = 3 * n_ff * ggml_row_size(GGML_TYPE_Q4_0, n_embd);
+    const size_t q8_exp_bytes = 3 * n_ff * ggml_row_size(GGML_TYPE_Q8_0, n_embd);
+    const int64_t budget_bytes = (int64_t) (2 * q4_exp_bytes + 2 * q8_exp_bytes);
+
+    std::vector<float> imat_embd(n_embd * n_expert, 1.0f);
+    std::vector<float> imat_ff(n_ff * n_expert, 1.0f);
+    // Give experts 0 and 2 high importance, experts 1 and 3 low importance.
+    std::vector<float> counts = { 100.0f, 1.0f, 100.0f, 1.0f };
+
+    std::vector<llama_model_imatrix_data> imat_data = {
+        { "blk.0.ffn_gate_exps.weight", imat_embd.data(), imat_embd.size() },
+        { "blk.0.ffn_up_exps.weight",   imat_embd.data(), imat_embd.size() },
+        { "blk.0.ffn_down_exps.weight", imat_ff.data(),   imat_ff.size()   },
+        { nullptr, nullptr, 0 },
+    };
+
+    llama_model_quantize_params qparams = llama_model_quantize_default_params();
+    qparams.ftype = LLAMA_FTYPE_MOSTLY_Q4_0;
+    qparams.nthread = 1;
+    qparams.imatrix = imat_data.data();
+
+    llama_moe_expert_mixed_options moe_opts;
+    moe_opts.budget_bytes = budget_bytes;
+    moe_opts.tiers = { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 };
+    moe_opts.scope = LLAMA_MOE_EXPERT_SCOPE_GLOBAL;
+    moe_opts.imatrix_counts["blk.0.ffn_gate_exps.weight"] = counts;
+    moe_opts.imatrix_counts["blk.0.ffn_up_exps.weight"]   = counts;
+    moe_opts.imatrix_counts["blk.0.ffn_down_exps.weight"] = counts;
+
+    const uint32_t qerr = llama_model_quantize_moe_mixed(inp_path.c_str(), out_path.c_str(), &qparams, &moe_opts);
+    require(qerr == 0, "llama_model_quantize_moe_mixed succeeded");
+
+    // 3. Verify emitted metadata and mixed-tier tensors in output GGUF.
+    {
+        struct gguf_init_params gip = { true, nullptr };
+        struct gguf_context * g = gguf_init_from_file(out_path.c_str(), gip);
+        require(g != nullptr, "open quantized GGUF");
+        const int64_t ver_id = gguf_find_key(g, "qwen3moe.expert_tier_version");
+        require(ver_id >= 0 && gguf_get_val_u32(g, ver_id) == 1, "expert_tier_version == 1");
+        const int64_t cnt_id = gguf_find_key(g, "qwen3moe.expert_tier_count");
+        require(cnt_id >= 0 && gguf_get_arr_n(g, cnt_id) == n_layer, "expert_tier_count length");
+        const uint32_t * cnts = (const uint32_t *) gguf_get_arr_data(g, cnt_id);
+        require(cnts[0] == 2, "layer 0 has 2 tiers");
+        require(gguf_find_tensor(g, "blk.0.ffn_down_exps.t0.weight") >= 0, "tier 0 down tensor exists");
+        require(gguf_find_tensor(g, "blk.0.ffn_down_exps.t1.weight") >= 0, "tier 1 down tensor exists");
+        require(gguf_find_tensor(g, "blk.0.ffn_exps_tier_map.t0") >= 0, "tier 0 map exists");
+        require(gguf_find_tensor(g, "blk.0.ffn_exps_tier_map.t1") >= 0, "tier 1 map exists");
+        gguf_free(g);
+    }
+
+    // 4. Reload with llama_model_load_from_file and run llama_decode.
+    llama_backend_init();
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(out_path.c_str(), mparams);
+    require(model != nullptr, "reload mixed-tier model");
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 32;
+    cparams.n_batch = 8;
+    cparams.n_threads = 1;
+    cparams.n_threads_batch = 1;
+    llama_context * lctx = llama_init_from_model(model, cparams);
+    require(lctx != nullptr, "create context for mixed-tier model");
+
+    llama_token tok = 0;
+    llama_batch batch = llama_batch_get_one(&tok, 1);
+    const int rc = llama_decode(lctx, batch);
+    require(rc == 0, "llama_decode succeeded on mixed-tier model");
+
+    const float * logits = llama_get_logits_ith(lctx, 0);
+    require(logits != nullptr, "logits present");
+    for (uint32_t i = 0; i < n_vocab; ++i) {
+        require(std::isfinite(logits[i]), "logit is finite");
+    }
+
+    llama_free(lctx);
+    llama_model_free(model);
+    llama_backend_free();
+
+    std::remove(inp_path.c_str());
+    std::remove(out_path.c_str());
+}
+
 int main() {
     test_type_capabilities();
     test_budget_solver();
     for (int64_t n_tokens : {1, 8, 33, 128}) {
         test_masked_tier_parity(n_tokens);
     }
+    test_end_to_end_quantize_and_decode();
     printf("test-moe-mixed: all tests passed\n");
     return 0;
 }

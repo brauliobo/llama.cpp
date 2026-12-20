@@ -1,6 +1,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "imatrix-loader.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <atomic>
@@ -810,7 +811,6 @@ int llama_quantize(int argc, char ** argv) {
             fprintf(stderr, "%s: --moe-expert-mixed requires --imatrix\n", __func__);
             return 1;
         }
-        (void) moe_expert_scope;
     }
 
     std::vector<std::string> imatrix_datasets;
@@ -1067,7 +1067,19 @@ int llama_quantize(int argc, char ** argv) {
     {
         const int64_t t_start_us = llama_time_us();
 
-        if (llama_model_quantize(fname_inp.c_str(), fname_out.c_str(), &params)) {
+        uint32_t qerr = 0;
+        if (moe_expert_budget != -1) {
+            llama_moe_expert_mixed_options moe_opts;
+            moe_opts.budget_bytes = moe_expert_budget;
+            moe_opts.tiers = moe_expert_tiers;
+            moe_opts.scope = (moe_expert_scope == "layer")
+                ? LLAMA_MOE_EXPERT_SCOPE_LAYER
+                : LLAMA_MOE_EXPERT_SCOPE_GLOBAL;
+            qerr = llama_model_quantize_moe_mixed(fname_inp.c_str(), fname_out.c_str(), &params, &moe_opts);
+        } else {
+            qerr = llama_model_quantize(fname_inp.c_str(), fname_out.c_str(), &params);
+        }
+        if (qerr) {
             fprintf(stderr, "%s: failed to quantize model from '%s'\n", __func__, fname_inp.c_str());
             const int signo = interrupt_signal.load();
 #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))

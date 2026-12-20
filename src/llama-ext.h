@@ -108,6 +108,13 @@ struct llama_moe_expert_mixed_options {
     std::unordered_map<std::string, std::vector<float>> imatrix_counts;
 };
 
+// Quantize a MoE model with per-expert mixed precision tiers.
+LLAMA_API uint32_t llama_model_quantize_moe_mixed(
+        const char * fname_inp,
+        const char * fname_out,
+        const llama_model_quantize_params * params,
+        const llama_moe_expert_mixed_options * moe_opts);
+
 // Create a mock model from a metadata descriptor (for testing).
 // The returned model must be freed with llama_model_free().
 LLAMA_API llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * desc);
