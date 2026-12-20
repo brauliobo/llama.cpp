@@ -420,16 +420,221 @@ static void quantize_row_impl(const float * x, typename tcq_traits<B>::block_t *
 }
 
 template <int B>
+struct tcq_fast_workspace {
+    static constexpr int T = tcq_traits<B>::t;
+    static constexpr int M = tcq_traits<B>::m;
+    float E[T][kStates];
+    float D[M];
+    float Dnext[M];
+    uint8_t bp[T][M];
+    uint8_t r_seq[T];
+};
+
+template <int B>
+static void quantize_block_tcq_fast(
+        const float * x,
+        const float * w_in,
+        typename tcq_traits<B>::block_t * out,
+        tcq_fast_workspace<B> & ws) {
+    constexpr int T = tcq_traits<B>::t;
+    constexpr int V = tcq_traits<B>::v;
+    constexpr int M = tcq_traits<B>::m;
+    constexpr int R = tcq_traits<B>::r;
+
+    float w[QK_TCQ];
+    float wmax = 0.0f;
+    if (w_in != nullptr) {
+        for (int i = 0; i < QK_TCQ; ++i) {
+            const float wi = std::max(0.0f, w_in[i]);
+            w[i] = wi;
+            if (wi > wmax) {
+                wmax = wi;
+            }
+        }
+    }
+    if (wmax > 0.0f) {
+        const float inv = 1.0f / wmax;
+        for (int i = 0; i < QK_TCQ; ++i) {
+            w[i] *= inv;
+        }
+    } else {
+        for (int i = 0; i < QK_TCQ; ++i) {
+            w[i] = 1.0f;
+        }
+    }
+
+    double sum_w = 0.0;
+    double sum_wx2 = 0.0;
+    float xmax = 0.0f;
+    for (int i = 0; i < QK_TCQ; ++i) {
+        const double xi = (double) x[i];
+        sum_w += (double) w[i];
+        sum_wx2 += (double) w[i] * xi * xi;
+        const float ax = std::fabs(x[i]);
+        if (ax > xmax) {
+            xmax = ax;
+        }
+    }
+
+    if (xmax == 0.0f || sum_wx2 == 0.0 || sum_w == 0.0) {
+        out->d = GGML_FP32_TO_FP16(0.0f);
+        std::memset(out->qs, 0, sizeof(out->qs));
+        return;
+    }
+
+    const float d0_f = (float) (tcq_traits<B>::init_scale * std::sqrt(sum_wx2 / sum_w));
+    const ggml_half d0_h = GGML_FP32_TO_FP16(d0_f);
+    const float d0 = GGML_FP16_TO_FP32(d0_h);
+    const float inv_d0 = 1.0f / d0;
+
+    float xn[QK_TCQ];
+    for (int i = 0; i < QK_TCQ; ++i) {
+        xn[i] = x[i] * inv_d0;
+    }
+
+    const auto & cb = get_codebook<B>();
+    for (int t = 0; t < T; ++t) {
+        float * Et = ws.E[t];
+        const int base = t * V;
+        if constexpr (V == 1) {
+            const float x0 = xn[base];
+            const float w0 = w[base];
+            for (int s = 0; s < kStates; ++s) {
+                const float d = x0 - cb.c[s][0];
+                Et[s] = w0 * d * d;
+            }
+        } else {
+            const float x0 = xn[base];
+            const float x1 = xn[base + 1];
+            const float w0 = w[base];
+            const float w1 = w[base + 1];
+            for (int s = 0; s < kStates; ++s) {
+                const float d0c = x0 - cb.c[s][0];
+                const float d1c = x1 - cb.c[s][1];
+                Et[s] = w0 * d0c * d0c + w1 * d1c * d1c;
+            }
+        }
+    }
+
+    // Two-lap circular Viterbi (fast tail-biting solver, O(2 * T * M * R) in float32).
+    std::memset(ws.D, 0, sizeof(ws.D));
+    for (int lap = 0; lap < 2; ++lap) {
+        for (int t = 0; t < T; ++t) {
+            const float * Et = ws.E[t];
+            uint8_t * bpt = ws.bp[t];
+            for (int v = 0; v < M; ++v) {
+                float best = 1e30f;
+                uint8_t best_r = 0;
+                for (int r = 0; r < R; ++r) {
+                    const int s = r * M + v;
+                    const float cand = ws.D[s >> B] + Et[s];
+                    if (cand < best) {
+                        best = cand;
+                        best_r = (uint8_t) r;
+                    }
+                }
+                ws.Dnext[v] = best;
+                bpt[v] = best_r;
+            }
+            std::memcpy(ws.D, ws.Dnext, sizeof(ws.D));
+        }
+        if (lap == 0) {
+            float dmin = ws.D[0];
+            for (int v = 1; v < M; ++v) {
+                if (ws.D[v] < dmin) {
+                    dmin = ws.D[v];
+                }
+            }
+            for (int v = 0; v < M; ++v) {
+                ws.D[v] -= dmin;
+            }
+        }
+    }
+
+    // Pick best closed cycle if one exists, otherwise clamp start to best_v and run 1 final lap.
+    int best_v = 0;
+    float best_val = ws.D[0];
+    int best_closed_v = -1;
+    float best_closed_val = 1e30f;
+    for (int v = 0; v < M; ++v) {
+        if (ws.D[v] < best_val) {
+            best_val = ws.D[v];
+            best_v = v;
+        }
+        int cur = v;
+        for (int t = T - 1; t >= 0; --t) {
+            cur = ((int) ws.bp[t][cur] * M + cur) >> B;
+        }
+        if (cur == v && ws.D[v] < best_closed_val) {
+            best_closed_val = ws.D[v];
+            best_closed_v = v;
+        }
+    }
+
+    int end_v = best_closed_v;
+    if (end_v < 0) {
+        for (int v = 0; v < M; ++v) {
+            ws.D[v] = 1e30f;
+        }
+        ws.D[best_v] = 0.0f;
+        for (int t = 0; t < T; ++t) {
+            const float * Et = ws.E[t];
+            uint8_t * bpt = ws.bp[t];
+            for (int v = 0; v < M; ++v) {
+                float best = 1e30f;
+                uint8_t best_r = 0;
+                for (int r = 0; r < R; ++r) {
+                    const int s = r * M + v;
+                    const float cand = ws.D[s >> B] + Et[s];
+                    if (cand < best) {
+                        best = cand;
+                        best_r = (uint8_t) r;
+                    }
+                }
+                ws.Dnext[v] = best;
+                bpt[v] = best_r;
+            }
+            std::memcpy(ws.D, ws.Dnext, sizeof(ws.D));
+        }
+        end_v = best_v;
+    }
+
+    int cur = end_v;
+    for (int t = T - 1; t >= 0; --t) {
+        const uint8_t r = ws.bp[t][cur];
+        ws.r_seq[t] = r;
+        cur = ((int) r * M + cur) >> B;
+    }
+
+    pack_bits<B>(ws.r_seq, out->qs);
+
+    double num = 0.0;
+    double den = 0.0;
+    for (int t = 0; t < T; ++t) {
+        const uint32_t s = ggml_tcq_state(out->qs, tcq_traits<B>::words, (unsigned) (t * B));
+        for (int j = 0; j < V; ++j) {
+            const int idx = t * V + j;
+            const double ci = (double) cb.c[s][j];
+            num += (double) w[idx] * (double) x[idx] * ci;
+            den += (double) w[idx] * ci * ci;
+        }
+    }
+
+    const float d_final = (den > 0.0) ? (float) (num / den) : d0;
+    out->d = GGML_FP32_TO_FP16(d_final);
+}
+
+template <int B>
 static size_t quantize_impl(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
     assert(n_per_row % QK_TCQ == 0);
     const int64_t nb = n_per_row / QK_TCQ;
     auto * y = (typename tcq_traits<B>::block_t *) dst;
-    auto ws = std::make_unique<tcq_workspace<B>>();
+    auto ws = std::make_unique<tcq_fast_workspace<B>>();
     for (int64_t row = 0; row < nrows; ++row) {
         const float * xrow = src + row * n_per_row;
         for (int64_t i = 0; i < nb; ++i) {
             const float * wptr = imatrix ? (imatrix + i * QK_TCQ) : nullptr;
-            quantize_block_tcq<B>(xrow + i * QK_TCQ, wptr, y + row * nb + i, *ws);
+            quantize_block_tcq_fast<B>(xrow + i * QK_TCQ, wptr, y + row * nb + i, *ws);
         }
     }
     return (size_t) nrows * (size_t) nb * sizeof(typename tcq_traits<B>::block_t);
