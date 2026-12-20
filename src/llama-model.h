@@ -986,6 +986,20 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    struct moe_tier {
+        struct ggml_tensor * gate_exps    = nullptr;
+        struct ggml_tensor * up_exps      = nullptr;
+        struct ggml_tensor * gate_up_exps = nullptr;
+        struct ggml_tensor * down_exps    = nullptr;
+        struct ggml_tensor * tier_map     = nullptr;
+    };
+
+    // per-layer routed-expert precision tiers; kept out of llama_layer because
+    // llama_model_saver iterates llama_layer as an array of tensor pointers
+    uint32_t expert_tier_version = 0;
+    std::vector<uint32_t> expert_tier_counts;
+    std::vector<std::vector<moe_tier>> expert_tiers;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1162,6 +1176,13 @@ struct llama_model_base : public llama_model {
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                 int64_t n_ff_, int64_t n_expert_, int flags);
+
+    // helper: load uniform routed experts or grouped precision tiers
+    void create_tensor_routed_exps(llama_layer & layer, int bid, int64_t n_embd_,
+                int64_t n_ff_, int64_t n_expert_, int flags, bool allow_fused_gate_up = true);
+
+    // helper: validate loaded tier maps after tensor data is available
+    void validate_expert_tiers(const llama_model_loader & ml) const;
 
     // helper: try to load merged qkv first, fall back to separate q, k, v
     void create_tensor_qkv(llama_layer & layer, int bid,

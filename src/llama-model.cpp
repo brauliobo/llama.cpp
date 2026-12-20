@@ -32,6 +32,7 @@
 #include <map>
 #include <numeric>
 #include <regex>
+#include <cinttypes>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1658,6 +1659,19 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_GROUP_COUNT,      hparams.n_expert_groups, false);
     ml.get_key(LLM_KV_EXPERT_GROUP_USED_COUNT, hparams.n_group_used,    false);
 
+    expert_tier_version = 0;
+    expert_tier_counts.clear();
+    if (ml.get_key(LLM_KV_EXPERT_TIER_VERSION, expert_tier_version, false)) {
+        if (expert_tier_version != 1) {
+            throw std::runtime_error(format("unsupported expert_tier_version: %u", expert_tier_version));
+        }
+        ml.get_arr(LLM_KV_EXPERT_TIER_COUNT, expert_tier_counts, true);
+        if ((int64_t) expert_tier_counts.size() != hparams.n_layer_all) {
+            throw std::runtime_error(format("expert_tier_count length %zu != n_layer_all %u",
+                expert_tier_counts.size(), hparams.n_layer_all));
+        }
+    }
+
     if (arch == LLM_ARCH_HUNYUAN_VL || arch == LLM_ARCH_HUNYUAN_DENSE) {
         if (hparams.n_expert <= 1) {
             hparams.n_expert = 0;
@@ -2005,6 +2019,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         layers.resize(n_layer_all);
+        expert_tiers.assign(n_layer_all, {});
 
         // call the per-model loading function
         load_arch_tensors(ml);
@@ -2218,6 +2233,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    validate_expert_tiers(ml);
 
     return true;
 }
@@ -3845,6 +3862,131 @@ void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, 
     if (layer.ffn_gate_up_exps == nullptr) {
         layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
         layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
+    }
+}
+
+void llama_model_base::create_tensor_routed_exps(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags, bool allow_fused_gate_up) {
+    const uint32_t n_tiers = (bid >= 0 && (size_t) bid < expert_tier_counts.size()) ? expert_tier_counts[bid] : 0;
+    if (n_tiers == 0) {
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", bid), {n_ff_, n_embd_, n_expert_}, flags);
+        if (allow_fused_gate_up) {
+            create_tensor_gate_up_exps(layer, bid, n_embd_, n_ff_, n_expert_, flags);
+        } else {
+            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
+            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", bid), {n_embd_, n_ff_, n_expert_}, flags);
+        }
+        return;
+    }
+
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        throw std::runtime_error("tensor-parallel split is not supported for tiered MoE experts");
+    }
+
+    if (expert_tiers.size() <= (size_t) bid) {
+        expert_tiers.resize(bid + 1);
+    }
+    auto & tiers = expert_tiers[bid];
+    tiers.clear();
+
+    auto get_tier_ne2 = [&](const LLM_TN_IMPL & tname) -> int64_t {
+        const auto * meta = ml ? ml->get_tensor_meta(tname.str().c_str()) : nullptr;
+        return meta ? meta->ne[2] : 0;
+    };
+
+    if (flags & TENSOR_SKIP) {
+        const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
+        for (uint32_t t = 0; t < n_tiers; ++t) {
+            const int64_t ne_t = get_tier_ne2(tn(LLM_TENSOR_FFN_DOWN_EXPS_TIER, "weight", bid, t));
+            if (ne_t > 0) {
+                create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_TIER,    "weight", bid, t), {n_ff_, n_embd_, ne_t}, skip);
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_TIER, "weight", bid, t), {n_embd_, n_ff_ * 2, ne_t}, skip | TENSOR_SKIP_IF_VIRTUAL);
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_TIER,    "weight", bid, t), {n_embd_, n_ff_, ne_t}, skip);
+                create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_TIER,      "weight", bid, t), {n_embd_, n_ff_, ne_t}, skip);
+                create_tensor(tn(LLM_TENSOR_FFN_EXPS_TIER_MAP,     nullptr, bid, t),           {1, n_expert_}, skip);
+            }
+        }
+        return;
+    }
+
+    tiers.resize(n_tiers);
+    int64_t total_experts = 0;
+    for (uint32_t t = 0; t < n_tiers; ++t) {
+        auto & tier = tiers[t];
+        const auto down_name = tn(LLM_TENSOR_FFN_DOWN_EXPS_TIER, "weight", bid, t);
+        const int64_t ne_t = get_tier_ne2(down_name);
+        if (ne_t <= 0 || ne_t > n_expert_) {
+            throw std::runtime_error(format("layer %d tier %u invalid expert count %" PRId64, bid, t, ne_t));
+        }
+        tier.down_exps = create_tensor(down_name, {n_ff_, n_embd_, ne_t}, flags);
+        if (allow_fused_gate_up) {
+            tier.gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_TIER, "weight", bid, t), {n_embd_, n_ff_ * 2, ne_t}, TENSOR_NOT_REQUIRED);
+        }
+        if (tier.gate_up_exps == nullptr) {
+            tier.gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_TIER, "weight", bid, t), {n_embd_, n_ff_, ne_t}, flags);
+            tier.up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_TIER,   "weight", bid, t), {n_embd_, n_ff_, ne_t}, flags);
+        }
+        tier.tier_map = create_tensor(tn(LLM_TENSOR_FFN_EXPS_TIER_MAP, nullptr, bid, t), {1, n_expert_}, flags);
+        if (tier.tier_map && tier.tier_map->type != GGML_TYPE_I32) {
+            throw std::runtime_error(format("layer %d tier %u map tensor must be I32", bid, t));
+        }
+        total_experts += ne_t;
+    }
+
+    if (total_experts != n_expert_) {
+        throw std::runtime_error(format("layer %d tier expert counts sum to %" PRId64 " != %" PRId64,
+            bid, total_experts, n_expert_));
+    }
+}
+
+void llama_model_base::validate_expert_tiers(const llama_model_loader & /*ml*/) const {
+    if (expert_tier_counts.empty()) {
+        return;
+    }
+    const int64_t n_expert = hparams.n_expert;
+    for (size_t il = 0; il < expert_tiers.size(); ++il) {
+        const auto & tiers = expert_tiers[il];
+        if (tiers.empty()) {
+            continue;
+        }
+        std::vector<int32_t> owner(n_expert, -1);
+        std::vector<int32_t> map_data(n_expert);
+        for (size_t t = 0; t < tiers.size(); ++t) {
+            const auto & tier = tiers[t];
+            GGML_ASSERT(tier.down_exps && tier.tier_map);
+            GGML_ASSERT(tier.tier_map->type == GGML_TYPE_I32);
+            const int64_t ne_t = tier.down_exps->ne[2];
+            ggml_backend_tensor_get(tier.tier_map, map_data.data(), 0, n_expert * sizeof(int32_t));
+            std::vector<bool> seen(ne_t, false);
+            for (int64_t e = 0; e < n_expert; ++e) {
+                const int32_t slot = map_data[e];
+                if (slot == -1) {
+                    continue;
+                }
+                if (slot < 0 || slot >= ne_t) {
+                    throw std::runtime_error(format("layer %zu tier %zu expert %" PRId64 " map slot %d out of range [0, %" PRId64 ")",
+                        il, t, e, slot, ne_t));
+                }
+                if (seen[slot]) {
+                    throw std::runtime_error(format("layer %zu tier %zu duplicate local slot %d", il, t, slot));
+                }
+                if (owner[e] != -1) {
+                    throw std::runtime_error(format("layer %zu expert %" PRId64 " belongs to multiple tiers (%d and %zu)",
+                        il, e, owner[e], t));
+                }
+                seen[slot] = true;
+                owner[e] = (int32_t) t;
+            }
+            for (int64_t s = 0; s < ne_t; ++s) {
+                if (!seen[s]) {
+                    throw std::runtime_error(format("layer %zu tier %zu local slot %" PRId64 " unused", il, t, s));
+                }
+            }
+        }
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (owner[e] == -1) {
+                throw std::runtime_error(format("layer %zu expert %" PRId64 " unassigned to any tier", il, e));
+            }
+        }
     }
 }
 

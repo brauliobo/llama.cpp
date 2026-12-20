@@ -4077,3 +4077,183 @@ void llama_quant_compute_types(
     // compute types
     for (size_t i = 0; i < n_tensors; i++) { result_types[i] = llama_tensor_get_type(*qs, &local_params, tensors[i], default_type, metadata[i]); }
 }
+
+bool llama_quant_type_supports_expert_tier(ggml_type type, int64_t n_cols) {
+    if ((int) type < 0 || type >= GGML_TYPE_COUNT) {
+        return false;
+    }
+    const auto * traits = ggml_get_type_traits(type);
+    if (!traits || !traits->type_name || traits->blck_size <= 0) {
+        return false;
+    }
+    if (n_cols <= 0 || (n_cols % traits->blck_size) != 0) {
+        return false;
+    }
+    // do not require from_float_ref: existing IQ types leave it null
+    const bool has_quant = ggml_get_type_traits_cpu(type)->from_float != nullptr;
+    const bool has_dequant = traits->to_float != nullptr;
+    if (!has_quant && !has_dequant) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<size_t> llama_quant_solve_expert_budget(
+        const std::vector<llama_quant_expert_item> & items,
+        int64_t budget_bytes) {
+    const size_t n = items.size();
+    std::vector<size_t> chosen(n, 0);
+    if (n == 0) {
+        if (budget_bytes < 0) {
+            throw std::runtime_error("negative expert budget");
+        }
+        return chosen;
+    }
+
+    struct cand {
+        size_t orig_idx;
+        int64_t bytes;
+        double err;
+        ggml_type type;
+    };
+
+    // build deterministic Pareto frontier per item
+    std::vector<std::vector<cand>> fronts(n);
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (items[a].layer != items[b].layer) {
+            return items[a].layer < items[b].layer;
+        }
+        return items[a].expert < items[b].expert;
+    });
+
+    int64_t min_total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto & it = items[i];
+        const size_t m = it.types.size();
+        if (m == 0 || it.bytes.size() != m || it.errors.size() != m) {
+            throw std::runtime_error("invalid expert allocation item");
+        }
+
+        std::vector<cand> sorted;
+        sorted.reserve(m);
+        for (size_t k = 0; k < m; ++k) {
+            sorted.push_back({k, it.bytes[k], it.errors[k], it.types[k]});
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const cand & a, const cand & b) {
+            if (a.bytes != b.bytes) {
+                return a.bytes < b.bytes;
+            }
+            if (a.err != b.err) {
+                return a.err < b.err;
+            }
+            return a.type < b.type;
+        });
+
+        if (!it.observed) {
+            // unobserved experts always stay at the cheapest valid type
+            fronts[i].push_back(sorted.front());
+            min_total += sorted.front().bytes;
+            continue;
+        }
+
+        // prune dominated candidates (same or more bytes without lower error)
+        for (const auto & c : sorted) {
+            if (fronts[i].empty()) {
+                fronts[i].push_back(c);
+            } else if (c.bytes == fronts[i].back().bytes) {
+                if (c.err < fronts[i].back().err) {
+                    fronts[i].back() = c;
+                }
+            } else if (c.err < fronts[i].back().err) {
+                fronts[i].push_back(c);
+            }
+        }
+        min_total += fronts[i].front().bytes;
+    }
+
+    if (min_total > budget_bytes) {
+        throw std::runtime_error(format("infeasible expert budget: min %" PRId64 " bytes > budget %" PRId64 " bytes",
+            min_total, budget_bytes));
+    }
+
+    auto eval_lambda = [&](double lambda, std::vector<size_t> & out_pos) -> int64_t {
+        int64_t total = 0;
+        out_pos.resize(n);
+        for (size_t idx : order) {
+            const auto & f = fronts[idx];
+            size_t best_k = 0;
+            double best_cost = f[0].err + lambda * (double) f[0].bytes;
+            for (size_t k = 1; k < f.size(); ++k) {
+                const double cost = f[k].err + lambda * (double) f[k].bytes;
+                if (cost < best_cost || (cost == best_cost && f[k].bytes < f[best_k].bytes)) {
+                    best_cost = cost;
+                    best_k = k;
+                }
+            }
+            out_pos[idx] = best_k;
+            total += f[best_k].bytes;
+        }
+        return total;
+    };
+
+    double lo = 0.0;
+    double hi = 1.0;
+    std::vector<size_t> pos;
+    int64_t total_lo = eval_lambda(lo, pos);
+    if (total_lo > budget_bytes) {
+        while (eval_lambda(hi, pos) > budget_bytes && hi < 1e30) {
+            hi *= 2.0;
+        }
+        for (int iter = 0; iter < 80; ++iter) {
+            const double mid = 0.5 * (lo + hi);
+            if (eval_lambda(mid, pos) <= budget_bytes) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        eval_lambda(hi, pos);
+    }
+
+    int64_t used = 0;
+    for (size_t i = 0; i < n; ++i) {
+        used += fronts[i][pos[i]].bytes;
+    }
+
+    // greedy residual upgrades by error reduction per byte
+    while (used < budget_bytes) {
+        int64_t remaining = budget_bytes - used;
+        size_t best_i = n;
+        size_t best_next = 0;
+        double best_gain = 0.0;
+        for (size_t idx : order) {
+            const auto & f = fronts[idx];
+            const size_t cur = pos[idx];
+            for (size_t k = cur + 1; k < f.size(); ++k) {
+                const int64_t dbytes = f[k].bytes - f[cur].bytes;
+                if (dbytes <= 0 || dbytes > remaining) {
+                    continue;
+                }
+                const double derr = f[cur].err - f[k].err;
+                const double gain = derr / (double) dbytes;
+                if (gain > best_gain) {
+                    best_gain = gain;
+                    best_i = idx;
+                    best_next = k;
+                }
+            }
+        }
+        if (best_i == n) {
+            break;
+        }
+        used += fronts[best_i][best_next].bytes - fronts[best_i][pos[best_i]].bytes;
+        pos[best_i] = best_next;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        chosen[i] = fronts[i][pos[i]].orig_idx;
+    }
+    return chosen;
+}

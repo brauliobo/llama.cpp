@@ -126,7 +126,8 @@ static void usage(const char * executable) {
     printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
     printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude]\n");
-    printf("       [--target-scoring] [--state-file] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
+    printf("       [--target-scoring] [--state-file] [--moe-expert-mixed] [--moe-expert-tiers] [--moe-expert-scope]\n");
+    printf("       model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
     printf("  --allow-requantize\n");
     printf("                                      allow requantizing tensors that have already been quantized\n");
     printf("                                      WARNING: this can severely reduce quality compared to quantizing\n");
@@ -658,6 +659,9 @@ int llama_quantize(int argc, char ** argv) {
     std::string target_scoring;
     float target_bpw = -1.0f;
     int64_t target_size = -1;
+    int64_t moe_expert_budget = -1;
+    std::vector<ggml_type> moe_expert_tiers;
+    std::string moe_expert_scope = "global";
 
     for (; arg_idx < argc && strncmp(argv[arg_idx], "--", 2) == 0; arg_idx++) {
         if (strcmp(argv[arg_idx], "--leave-output-tensor") == 0) {
@@ -745,6 +749,25 @@ int llama_quantize(int argc, char ** argv) {
             }
         } else if (strcmp(argv[arg_idx], "--keep-split") == 0) {
             params.keep_split = true;
+        } else if (strcmp(argv[arg_idx], "--moe-expert-mixed") == 0) {
+            if (arg_idx == argc-1 || !parse_target_size(argv[++arg_idx], moe_expert_budget)) {
+                usage(argv[0]);
+            }
+        } else if (strcmp(argv[arg_idx], "--moe-expert-tiers") == 0) {
+            if (arg_idx == argc-1 || !parse_target_exclude(argv[++arg_idx], moe_expert_tiers)) {
+                usage(argv[0]);
+            }
+        } else if (strcmp(argv[arg_idx], "--moe-expert-scope") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            const char * scope_str = argv[++arg_idx];
+            if (strcmp(scope_str, "global") == 0 || strcmp(scope_str, "layer") == 0) {
+                moe_expert_scope = scope_str;
+            } else {
+                fprintf(stderr, "%s: invalid --moe-expert-scope '%s' (expected global or layer)\n", __func__, scope_str);
+                return 1;
+            }
         } else if (strcmp(argv[arg_idx], "--max-buffer-size") == 0) {
             if (arg_idx == argc-1) {
                 usage(argv[0]);
@@ -773,6 +796,21 @@ int llama_quantize(int argc, char ** argv) {
     if (!target_scoring.empty() && target_bpw == -1.0f && target_size == -1) {
         fprintf(stderr, "%s: --target-scoring needs --target-bpw or --target-size\n", __func__);
         return 1;
+    }
+    if (moe_expert_budget != -1) {
+        if (target_bpw != -1.0f || target_size != -1) {
+            fprintf(stderr, "%s: --moe-expert-mixed cannot be combined with --target-bpw or --target-size\n", __func__);
+            return 1;
+        }
+        if (moe_expert_tiers.empty()) {
+            fprintf(stderr, "%s: --moe-expert-mixed requires --moe-expert-tiers\n", __func__);
+            return 1;
+        }
+        if (imatrix_file.empty()) {
+            fprintf(stderr, "%s: --moe-expert-mixed requires --imatrix\n", __func__);
+            return 1;
+        }
+        (void) moe_expert_scope;
     }
 
     std::vector<std::string> imatrix_datasets;

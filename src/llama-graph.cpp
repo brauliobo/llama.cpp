@@ -2624,8 +2624,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    const bool has_tiers = il >= 0 && (size_t) il < model.expert_tiers.size() && !model.expert_tiers[il].empty();
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    const llama_moe_cache_lookup cache = (has_tiers || moe_cache == nullptr) ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -2639,12 +2641,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
-    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+    auto build_experts_w = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached,
+            ggml_tensor * w_gate, ggml_tensor * w_up, ggml_tensor * w_gate_up, ggml_tensor * w_down) {
         ggml_tensor * up = nullptr;
 
-        if (gate_up_exps) {
+        if (w_gate_up) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, il); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = build_lora_mm_id(w_gate_up, cur, ids, mm_ids, cached, il); // [n_ff*2, n_expert_used, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
@@ -2659,7 +2662,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
+            up = build_lora_mm_id(w_up, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
@@ -2667,8 +2670,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 cb(up, "ffn_moe_up_biased", il);
             }
 
-            if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
+            if (w_gate) {
+                cur = build_lora_mm_id(w_gate, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
             } else {
                 cur = up;
@@ -2769,7 +2772,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
-        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(w_down) != GGML_PREC_BF16;
 
         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
 
@@ -2778,7 +2781,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * experts = build_lora_mm_id(w_down, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2788,12 +2791,30 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+        return build_experts_w(cur, ids, mm_ids, cached, gate_exps, up_exps, gate_up_exps, down_exps);
+    };
+
+    ggml_tensor * experts = nullptr;
+    if (has_tiers) {
+        GGML_ASSERT(moe_cache == nullptr && "MoE cache is not supported with tiered experts");
+        ggml_tensor * flat_ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        flat_ids = ggml_reshape_1d(ctx0, flat_ids, n_expert_used * n_tokens);
+        for (const auto & tier : model.expert_tiers[il]) {
+            ggml_tensor * ids_t = ggml_get_rows(ctx0, tier.tier_map, flat_ids);
+            ids_t = ggml_reshape_2d(ctx0, ids_t, n_expert_used, n_tokens);
+            ggml_tensor * y_t = build_experts_w(cur, ids_t, nullptr, false,
+                    tier.gate_exps, tier.up_exps, tier.gate_up_exps, tier.down_exps);
+            experts = experts == nullptr ? y_t : ggml_add(ctx0, experts, y_t);
+        }
+    } else {
+        experts = cache.slots == nullptr ?
+            build_experts(cur, selected_experts, nullptr, true) :
+            moe_cache->build_experts(*this, cache, cur, selected_experts,
+                    [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                        return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+                    }, &build_experts);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

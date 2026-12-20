@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,41 @@ struct llama_quant_model_desc {
     uint32_t n_expert;
     uint32_t n_embd_head_k;
     uint32_t n_embd_head_v;
+};
+
+// Per-expert byte-constrained allocation item (one complete routed expert).
+struct llama_quant_expert_item {
+    int32_t layer = 0;
+    int32_t expert = 0;
+    std::vector<ggml_type> types;
+    std::vector<int64_t> bytes;
+    std::vector<double> errors;
+    bool observed = true;
+};
+
+// Solve the multiple-choice knapsack budget problem for routed experts.
+// Returns selected type index per item, or throws std::runtime_error if infeasible.
+LLAMA_API std::vector<size_t> llama_quant_solve_expert_budget(
+        const std::vector<llama_quant_expert_item> & items,
+        int64_t budget_bytes);
+
+// Check whether a GGML type has the required capabilities for P1 tiered experts.
+// Avoids any hardcoded type whitelist so future types (e.g. TCQ/E8P) work automatically.
+LLAMA_API bool llama_quant_type_supports_expert_tier(
+        ggml_type type,
+        int64_t n_cols);
+
+enum llama_moe_expert_scope {
+    LLAMA_MOE_EXPERT_SCOPE_GLOBAL = 0,
+    LLAMA_MOE_EXPERT_SCOPE_LAYER  = 1,
+};
+
+struct llama_moe_expert_mixed_options {
+    int64_t budget_bytes = 0;
+    std::vector<ggml_type> tiers;
+    llama_moe_expert_scope scope = LLAMA_MOE_EXPERT_SCOPE_GLOBAL;
+    // Per-tensor routing counts keyed by tensor name.
+    std::unordered_map<std::string, std::vector<float>> imatrix_counts;
 };
 
 // Create a mock model from a metadata descriptor (for testing).

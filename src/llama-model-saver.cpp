@@ -217,6 +217,10 @@ void llama_model_saver::add_kv_from_model() {
     // add_kv(LLM_KV_TENSOR_DATA_LAYOUT,                ???);
     add_kv(LLM_KV_EXPERT_COUNT,                      hparams.n_expert);
     add_kv(LLM_KV_EXPERT_USED_COUNT,                 hparams.n_expert_used());
+    if (model->expert_tier_version != 0 && !model->expert_tier_counts.empty()) {
+        add_kv(LLM_KV_EXPERT_TIER_VERSION,           model->expert_tier_version);
+        add_kv(LLM_KV_EXPERT_TIER_COUNT,             model->expert_tier_counts);
+    }
     add_kv(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
     add_kv(LLM_KV_EXPERT_GROUP_COUNT,                hparams.n_expert_groups);
     add_kv(LLM_KV_EXPERT_GROUP_USED_COUNT,           hparams.n_group_used);
@@ -598,6 +602,16 @@ void llama_model_saver::add_tensors_from_model() {
                 continue;
             }
             add_tensor(tensor);
+        }
+    }
+
+    for (const auto & tiers : model->expert_tiers) {
+        for (const auto & tier : tiers) {
+            for (const ggml_tensor * tensor : { tier.gate_exps, tier.up_exps, tier.gate_up_exps, tier.down_exps, tier.tier_map }) {
+                if (tensor != nullptr && seen.insert(tensor).second) {
+                    add_tensor(tensor);
+                }
+            }
         }
     }
 
