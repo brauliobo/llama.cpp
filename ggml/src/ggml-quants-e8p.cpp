@@ -26,22 +26,21 @@ static inline void e8p_unpack_base(uint8_t idx, int8_t a[8]) {
 
 struct e8p_base_table {
     int8_t a[256][8];
-    int8_t a_abs[256][8];
-    uint8_t neg_mask[256];
+    float  af[256][8];
+    float  af_abs[256][8];
+    float  norm2_half[256]; // 0.25 * sum(a[i]^2)
 
     e8p_base_table() {
         for (int idx = 0; idx < 256; idx++) {
             e8p_unpack_base((uint8_t) idx, a[idx]);
-            uint8_t nm = 0;
+            float n2 = 0.0f;
             for (int i = 0; i < 8; i++) {
-                if (a[idx][i] < 0) {
-                    a_abs[idx][i] = (int8_t) -a[idx][i];
-                    nm |= (uint8_t) (1u << i);
-                } else {
-                    a_abs[idx][i] = a[idx][i];
-                }
+                const float v = (float) a[idx][i];
+                af[idx][i] = v;
+                af_abs[idx][i] = std::fabs(v);
+                n2 += v * v;
             }
-            neg_mask[idx] = nm;
+            norm2_half[idx] = 0.25f * n2;
         }
     }
 };
@@ -66,74 +65,150 @@ static inline uint16_t e8p_fp32_to_fp16_bits(float f) {
 
 static inline uint16_t e8p_quantize_vec8(const float x[8], const float * w, float d, double * out_sse, double * out_A, double * out_B) {
     const e8p_base_table & tbl = get_e8p_base();
-    double best_sse = std::numeric_limits<double>::infinity();
-    uint16_t best_code = 0;
-    double best_A = 0.0;
-    double best_B = 0.0;
+    const float inv_d = 1.0f / d;
+    float y[8];
+    float wf[8];
+    for (int i = 0; i < 8; i++) {
+        y[i] = x[i] * inv_d;
+        wf[i] = w ? w[i] : 1.0f;
+    }
 
-    for (int s_idx = 0; s_idx < 2; s_idx++) {
-        const int u = (s_idx == 0) ? 1 : -1;
-        const float shift = d * (float) u * 0.25f;
-        float z[8];
-        for (int i = 0; i < 8; i++) {
-            z[i] = x[i] - shift;
-        }
+    float best_score = std::numeric_limits<float>::infinity();
+    int best_idx = 0;
+    int best_u = 1;
+    uint8_t best_bmask = 0;
 
-        for (int idx = 0; idx < 256; idx++) {
-            const int8_t * a = tbl.a[idx];
-            int8_t b[8];
-            int neg_count = 0;
-            int min_i = 0;
-            double min_cost = std::numeric_limits<double>::infinity();
-
+    if (w == nullptr) {
+        for (int s_idx = 0; s_idx < 2; s_idx++) {
+            const int u = (s_idx == 0) ? 1 : -1;
+            const float shift = 0.25f * (float) u;
+            float z[8];
+            float az[8];
+            uint8_t z_neg = 0;
+            float z_norm2 = 0.0f;
             for (int i = 0; i < 8; i++) {
-                const float za = z[i] * (float) a[i];
-                if (za < 0.0f) {
-                    b[i] = -1;
-                    neg_count++;
-                } else {
-                    b[i] = 1;
+                const float zi = y[i] - shift;
+                z[i] = zi;
+                az[i] = std::fabs(zi);
+                if (zi < 0.0f) {
+                    z_neg |= (uint8_t) (1u << i);
                 }
-                const double wi = w ? (double) w[i] : 1.0;
-                const double cost = wi * std::fabs((double) za);
-                if (cost < min_cost) {
-                    min_cost = cost;
-                    min_i = i;
-                }
+                z_norm2 += zi * zi;
             }
 
-            if (neg_count & 1) {
-                b[min_i] = (int8_t) -b[min_i];
-            }
+            for (int idx = 0; idx < 256; idx++) {
+                const float * af = tbl.af[idx];
+                const float * afa = tbl.af_abs[idx];
+                float dot = 0.0f;
+                float min_c = std::numeric_limits<float>::infinity();
+                int min_i = 0;
+                int neg_count = 0;
+                uint8_t bmask = 0;
 
-            double sse = 0.0;
-            double A = 0.0;
-            double B = 0.0;
-            for (int i = 0; i < 8; i++) {
-                const double q = 0.5 * (double) (b[i] * a[i]) + 0.25 * (double) u;
-                const double wi = w ? (double) w[i] : 1.0;
-                const double xi = (double) x[i];
-                const double diff = xi - (double) d * q;
-                sse += wi * diff * diff;
-                A += wi * xi * q;
-                B += wi * q * q;
-            }
-
-            if (sse < best_sse) {
-                best_sse = sse;
-                best_A = A;
-                best_B = B;
-                uint8_t signs = 0;
                 for (int i = 0; i < 8; i++) {
-                    if (b[i] < 0) {
-                        signs |= (uint8_t) (1u << e8p_perm_index(i));
+                    const float c = az[i] * afa[i];
+                    dot += c;
+                    if (c < min_c) {
+                        min_c = c;
+                        min_i = i;
+                    }
+                    const bool is_neg = (z[i] * af[i]) < 0.0f;
+                    if (is_neg) {
+                        neg_count++;
+                        bmask |= (uint8_t) (1u << i);
                     }
                 }
-                const uint8_t raw = (uint8_t) (signs ^ (uint8_t) (u == -1));
-                best_code = (uint16_t) (((uint16_t) idx << 8) | raw);
+                if (neg_count & 1) {
+                    dot -= 2.0f * min_c;
+                    bmask ^= (uint8_t) (1u << min_i);
+                }
+
+                // ||z - 0.5*(b*a)||^2 = ||z||^2 + 0.25*||a||^2 - dot
+                const float score = z_norm2 + tbl.norm2_half[idx] - dot;
+                if (score < best_score) {
+                    best_score = score;
+                    best_idx = idx;
+                    best_u = u;
+                    best_bmask = bmask;
+                }
+            }
+        }
+    } else {
+        for (int s_idx = 0; s_idx < 2; s_idx++) {
+            const int u = (s_idx == 0) ? 1 : -1;
+            const float shift = 0.25f * (float) u;
+            float z[8];
+            float wz[8];
+            float awz[8];
+            float wz_norm2 = 0.0f;
+            for (int i = 0; i < 8; i++) {
+                const float zi = y[i] - shift;
+                z[i] = zi;
+                wz[i] = wf[i] * zi;
+                awz[i] = std::fabs(wz[i]);
+                wz_norm2 += wf[i] * zi * zi;
+            }
+
+            for (int idx = 0; idx < 256; idx++) {
+                const float * af = tbl.af[idx];
+                const float * afa = tbl.af_abs[idx];
+                float dot = 0.0f;
+                float q_norm2 = 0.0f;
+                float min_c = std::numeric_limits<float>::infinity();
+                int min_i = 0;
+                int neg_count = 0;
+                uint8_t bmask = 0;
+
+                for (int i = 0; i < 8; i++) {
+                    const float c = awz[i] * afa[i];
+                    dot += c;
+                    q_norm2 += wf[i] * (0.25f * afa[i] * afa[i]);
+                    if (c < min_c) {
+                        min_c = c;
+                        min_i = i;
+                    }
+                    if ((z[i] * af[i]) < 0.0f) {
+                        neg_count++;
+                        bmask |= (uint8_t) (1u << i);
+                    }
+                }
+                if (neg_count & 1) {
+                    dot -= 2.0f * min_c;
+                    bmask ^= (uint8_t) (1u << min_i);
+                }
+
+                const float score = wz_norm2 + q_norm2 - dot;
+                if (score < best_score) {
+                    best_score = score;
+                    best_idx = idx;
+                    best_u = u;
+                    best_bmask = bmask;
+                }
             }
         }
     }
+
+    // Compute exact winning code, SSE, A, B once.
+    uint8_t signs = 0;
+    double best_sse = 0.0;
+    double best_A = 0.0;
+    double best_B = 0.0;
+    const int8_t * a = tbl.a[best_idx];
+    for (int i = 0; i < 8; i++) {
+        const int bi = ((best_bmask >> i) & 1u) ? -1 : 1;
+        if (bi < 0) {
+            signs |= (uint8_t) (1u << e8p_perm_index(i));
+        }
+        const double q = 0.5 * (double) (bi * a[i]) + 0.25 * (double) best_u;
+        const double wi = w ? (double) w[i] : 1.0;
+        const double xi = (double) x[i];
+        const double diff = xi - (double) d * q;
+        best_sse += wi * diff * diff;
+        best_A += wi * xi * q;
+        best_B += wi * q * q;
+    }
+    const uint8_t raw = (uint8_t) (signs ^ (uint8_t) (best_u == -1));
+    const uint16_t best_code = (uint16_t) (((uint16_t) best_idx << 8) | raw);
 
     if (out_sse) {
         *out_sse = best_sse;
@@ -187,32 +262,15 @@ static void e8p_quantize_block(const float x[QK_E8P], const float * w, block_e8p
     }
 
     const float rms = (float) std::sqrt(energy / sum_w);
-    const float start_mults[4] = { 0.85f, 1.00f, 1.15f, 1.30f };
+    const float start_mults[2] = { 0.95f, 1.15f };
 
     double best_sse = std::numeric_limits<double>::infinity();
     uint16_t best_bits = 0;
     uint16_t best_codes[16] = {};
 
-    auto try_fp16_bits = [&](uint16_t bits) {
-        if (bits == 0 || bits >= 0x7c00) {
-            return;
-        }
-        const float d = e8p_fp16_to_fp32(bits);
-        if (!(d > 0.0f)) {
-            return;
-        }
-        uint16_t codes[16];
-        const double sse = e8p_eval_scale(x, w, d, codes, nullptr, nullptr);
-        if (sse < best_sse) {
-            best_sse = sse;
-            best_bits = bits;
-            std::memcpy(best_codes, codes, sizeof(best_codes));
-        }
-    };
-
     for (float m : start_mults) {
         float d = rms * m;
-        for (int iter = 0; iter < 6; iter++) {
+        for (int iter = 0; iter < 3; iter++) {
             uint16_t bits = e8p_fp32_to_fp16_bits(d);
             if (bits == 0 || bits >= 0x7c00) {
                 break;
@@ -234,17 +292,10 @@ static void e8p_quantize_block(const float x[QK_E8P], const float * w, block_e8p
                 break;
             }
             const float d_next = (float) (sum_A / sum_B);
-            if (std::fabs(d_next - d16) <= 1e-6f * d16) {
+            if (std::fabs(d_next - d16) <= 1e-4f * d16) {
                 break;
             }
             d = d_next;
-        }
-    }
-
-    if (best_bits > 0) {
-        try_fp16_bits((uint16_t) (best_bits - 1));
-        if (best_bits + 1 < 0x7c00) {
-            try_fp16_bits((uint16_t) (best_bits + 1));
         }
     }
 
