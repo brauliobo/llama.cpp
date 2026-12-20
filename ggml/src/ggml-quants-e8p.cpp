@@ -244,7 +244,27 @@ static double e8p_eval_scale(const float * x, const float * w, float d, uint16_t
     return total_sse;
 }
 
-static void e8p_quantize_block(const float x[QK_E8P], const float * w, block_e8p_2 * dst) {
+static void e8p_quantize_block(const float x[QK_E8P], const float * w_in, block_e8p_2 * dst) {
+    float w_norm[QK_E8P];
+    const float * w = nullptr;
+    if (w_in != nullptr) {
+        float wmax = 0.0f;
+        for (int i = 0; i < QK_E8P; i++) {
+            const float wi = std::max(0.0f, w_in[i]);
+            w_norm[i] = wi;
+            if (wi > wmax) {
+                wmax = wi;
+            }
+        }
+        if (wmax > 0.0f) {
+            const float inv = 1.0f / wmax;
+            for (int i = 0; i < QK_E8P; i++) {
+                w_norm[i] *= inv;
+            }
+            w = w_norm;
+        }
+    }
+
     double energy = 0.0;
     double sum_w = 0.0;
     for (int i = 0; i < QK_E8P; i++) {
