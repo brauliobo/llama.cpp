@@ -320,6 +320,9 @@ static int test_vec_dot_q(bool verbose) {
 
     for (int i = 0; i < GGML_TYPE_COUNT; i++) {
         ggml_type type = (ggml_type) i;
+        if (type == GGML_TYPE_TCQ1_5 || type == GGML_TYPE_TCQ2_0) {
+            continue;
+        }
         const auto * qfns = ggml_get_type_traits(type);
         const auto * qfns_cpu = ggml_get_type_traits_cpu(type);
 
@@ -489,6 +492,101 @@ static int test_ptq1_0_roundtrip(bool verbose) {
     return failed || byte_failures != 0;
 }
 
+static int test_tcq_contract(bool verbose) {
+    static_assert(GGML_TYPE_TCQ1_5 == 144, "wrong TCQ1_5 type id");
+    static_assert(GGML_TYPE_TCQ2_0 == 145, "wrong TCQ2_0 type id");
+
+    int failed = 0;
+
+    const auto * t15 = ggml_get_type_traits(GGML_TYPE_TCQ1_5);
+    const auto * t20 = ggml_get_type_traits(GGML_TYPE_TCQ2_0);
+    const auto * tq8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    if (t15->type_size != 26 || t20->type_size != 34) {
+        printf("tcq block size mismatch: tcq1_5=%zu tcq2_0=%zu\n", t15->type_size, t20->type_size);
+        return 1;
+    }
+
+    // Zero block check
+    std::vector<float> zeros(128, 0.0f);
+    std::vector<uint8_t> qz15(26, 0xaa), qz20(34, 0xaa);
+    t15->from_float_ref(zeros.data(), qz15.data(), 128);
+    t20->from_float_ref(zeros.data(), qz20.data(), 128);
+    for (uint8_t b : qz15) { if (b != 0) { failed++; break; } }
+    for (uint8_t b : qz20) { if (b != 0) { failed++; break; } }
+
+    // Seeded Gaussian NMSE + strict dot check
+    const int nrows = 256;
+    const int k = 128;
+    std::vector<float> x(nrows * k);
+    std::vector<float> act(k);
+    uint64_t rng = 144145ULL;
+    auto rand_uniform = [&]() -> double {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return ((double) (rng >> 11) + 0.5) / 9007199254740992.0;
+    };
+    auto rand_gauss = [&]() -> float {
+        const double u1 = rand_uniform();
+        const double u2 = rand_uniform();
+        return (float) (std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2));
+    };
+    for (float & v : x) { v = rand_gauss(); }
+    for (float & v : act) { v = rand_gauss(); }
+
+    std::vector<uint8_t> act_q(ggml_row_size(GGML_TYPE_Q8_0, k));
+    std::vector<float> act_dq(k);
+    tq8->from_float_ref(act.data(), act_q.data(), k);
+    tq8->to_float(act_q.data(), act_dq.data(), k);
+
+    struct tcq_case {
+        ggml_type type;
+        double max_nmse;
+    };
+    const tcq_case cases[] = {
+        { GGML_TYPE_TCQ1_5, 0.148 },
+        { GGML_TYPE_TCQ2_0, 0.076 },
+    };
+
+    for (const auto & tc : cases) {
+        const auto * qfns = ggml_get_type_traits(tc.type);
+        const auto * qfns_cpu = ggml_get_type_traits_cpu(tc.type);
+        std::vector<uint8_t> q(nrows * qfns->type_size);
+        std::vector<float> dq(nrows * k);
+
+        for (int r = 0; r < nrows; ++r) {
+            qfns->from_float_ref(x.data() + r * k, q.data() + r * qfns->type_size, k);
+            qfns->to_float(q.data() + r * qfns->type_size, dq.data() + r * k, k);
+        }
+
+        double mse = 0.0, energy = 0.0;
+        for (int i = 0; i < nrows * k; ++i) {
+            const double diff = (double) x[i] - (double) dq[i];
+            mse += diff * diff;
+            energy += (double) x[i] * (double) x[i];
+        }
+        const double nmse = mse / energy;
+        const bool nmse_ok = nmse <= tc.max_nmse;
+        if (!nmse_ok) { failed++; }
+
+        // Strict dot check against independently dequantized TCQ and Q8_0
+        float dot_kernel = 0.0f;
+        qfns_cpu->vec_dot(k, &dot_kernel, 0, q.data(), 0, act_q.data(), 0, 1);
+        double dot_ref = 0.0;
+        for (int i = 0; i < k; ++i) {
+            dot_ref += (double) dq[i] * (double) act_dq[i];
+        }
+        const double dot_err = std::fabs((double) dot_kernel - dot_ref);
+        const bool dot_ok = dot_err < 1e-4;
+        if (!dot_ok) { failed++; }
+
+        printf("%6s contract: NMSE=%.6f (<= %.3f) dot_err=%.2e [%s]\n",
+            ggml_type_name(tc.type), nmse, tc.max_nmse, dot_err,
+            RESULT_STR[!(nmse_ok && dot_ok)]);
+        (void) verbose;
+    }
+
+    return failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -513,6 +611,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_tcq_contract(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

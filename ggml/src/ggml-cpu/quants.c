@@ -5,6 +5,7 @@
 #include "simd-mappings.h"
 #include "vec.h"
 #include "ggml-quants.h"
+#include "../ggml-tcq.h"
 #include "quants.h"
 
 #include "arch-fallback.h"
@@ -33,6 +34,14 @@ void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 
 void quantize_row_ptq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_ptq1_0_ref(x, y, k);
+}
+
+void quantize_row_tcq1_5(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tcq1_5_ref(x, y, k);
+}
+
+void quantize_row_tcq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tcq2_0_ref(x, y, k);
 }
 
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
@@ -583,6 +592,74 @@ void ggml_vec_dot_ptq1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
             sumi += d1 * sumi_block;
         }
 
+        sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_tcq1_5_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_TCQ == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const int nb = n / QK_TCQ;
+    const block_tcq1_5 * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float sumi = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i * 4 + g];
+            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+            float sumg = 0.0f;
+            for (int p = 0; p < 16; ++p) {
+                const unsigned t = (unsigned) (g * 16 + p);
+                const uint32_t st = ggml_tcq_state(x[i].qs, 12u, 3u * t);
+                float a, b;
+                ggml_tcq_hyb_pair(st, &a, &b);
+                sumg += a * (float) yb->qs[2 * p] + b * (float) yb->qs[2 * p + 1];
+            }
+            sumi += d1 * sumg;
+        }
+        sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_tcq2_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_TCQ == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const int nb = n / QK_TCQ;
+    const block_tcq2_0 * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        float sumi = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i * 4 + g];
+            const float d1 = GGML_CPU_FP16_TO_FP32(yb->d);
+            float sumg = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                const unsigned t = (unsigned) (g * 32 + j);
+                const uint32_t st = ggml_tcq_state(x[i].qs, 16u, 2u * t);
+                sumg += ggml_tcq_1mad(st) * (float) yb->qs[j];
+            }
+            sumi += d1 * sumg;
+        }
         sumf += d0 * sumi;
     }
 

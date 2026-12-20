@@ -160,6 +160,8 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_TCQ1_5        = 144, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_TCQ2_0        = 145, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -466,6 +468,7 @@ extern "C" {
         bool quantize_output_tensor;                                // quantize output.weight
         bool only_copy;                                             // only copy tensors - ftype, allow_requantize and quantize_output_tensor are ignored
         bool pure;                                                  // quantize all tensors to the default type
+        bool hadamard;                                              // apply normalized 128-wide Sylvester FWHT before TCQ quantization
         bool keep_split;                                            // quantize to the same number of shards
         bool dry_run;                                               // calculate and show the final quantization size without performing quantization
         const struct llama_model_imatrix_data * imatrix;            // pointer to importance matrix data

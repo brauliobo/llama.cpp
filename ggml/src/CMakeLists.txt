@@ -199,6 +199,9 @@ add_library(ggml-base
             ggml-threading.cpp
             ggml-threading.h
             ggml-quants.c
+            ggml-tcq.cpp
+            ggml-tcq.h
+            ggml-tcq-table.h
             ggml-quants.h
             gguf.cpp)
 

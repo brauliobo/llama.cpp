@@ -474,7 +474,9 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
-        case GGML_TYPE_PTQ1_0: return GGML_TYPE_Q4_0;
+        case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_TCQ1_5:
+        case GGML_TYPE_TCQ2_0: return GGML_TYPE_Q4_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
@@ -633,7 +635,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
                 new_type = GGML_TYPE_IQ3_S;
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0 ||
-                     ftype == LLAMA_FTYPE_MOSTLY_PTQ1_0) {
+                     ftype == LLAMA_FTYPE_MOSTLY_PTQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TCQ1_5 || ftype == LLAMA_FTYPE_MOSTLY_TCQ2_0) {
                 new_type = GGML_TYPE_Q4_K;
             }
         }
@@ -3361,6 +3363,8 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0:  return GGML_TYPE_PTQ1_0;
+        case LLAMA_FTYPE_MOSTLY_TCQ1_5:  return GGML_TYPE_TCQ1_5;
+        case LLAMA_FTYPE_MOSTLY_TCQ2_0:  return GGML_TYPE_TCQ2_0;
         // Lattice and Non-linear quants
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;
@@ -3780,6 +3784,35 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     };
 
     // no output file for --dry-run
+    std::unordered_set<std::string> hadamard_weights;
+    if (params->hadamard) {
+        if (gguf_find_key(ml.metadata, "prism.hadamard.version") >= 0) {
+            throw std::runtime_error("model already contains prism.hadamard metadata; double folding is not allowed");
+        }
+        std::vector<const char *> weight_names;
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const ggml_type ttype = metadata[i].target_type;
+            const std::string & name = metadata[i].name;
+            if ((ttype == GGML_TYPE_TCQ1_5 || ttype == GGML_TYPE_TCQ2_0) &&
+                    tensors[i]->tensor->ne[0] % 128 == 0 &&
+                    name.find("token_embd") == std::string::npos &&
+                    name.find("output.weight") == std::string::npos) {
+                hadamard_weights.insert(name);
+                weight_names.push_back(name.c_str());
+            }
+        }
+        if (!weight_names.empty()) {
+            for (auto & ctx_out : ctx_outs) {
+                gguf_set_val_u32(ctx_out.get(), "prism.hadamard.version", 1);
+                gguf_set_val_u32(ctx_out.get(), "prism.hadamard.block_size", 128);
+                gguf_set_val_str(ctx_out.get(), "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
+                gguf_set_val_str(ctx_out.get(), "prism.hadamard.axis", "input-last-dimension");
+                gguf_set_val_str(ctx_out.get(), "prism.hadamard.sign_mode", "identity");
+                gguf_set_arr_str(ctx_out.get(), "prism.hadamard.weight_names", weight_names.data(), weight_names.size());
+            }
+        }
+    }
+
     if (!params->dry_run) { new_ofstream(0); }
 
     // main loop: iterate over all weights
@@ -3913,6 +3946,52 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         f32_data = (const float *) f32_conv_buf.data();
                     }
 
+                    const float * imatrix_use = imatrix;
+                    std::vector<float> imatrix_hdmd;
+                    if (params->hadamard && hadamard_weights.count(metadata[i].name)) {
+                        if (f32_data != (const float *) f32_conv_buf.data()) {
+                            if (f32_conv_buf.size() < (size_t) nelements_cur) {
+                                f32_conv_buf.resize(nelements_cur);
+                            }
+                            std::memcpy(f32_conv_buf.data(), f32_data, (size_t) nelements_cur * sizeof(float));
+                            f32_data = (const float *) f32_conv_buf.data();
+                        }
+                        float * buf = (float *) f32_conv_buf.data();
+                        const float norm = 1.0f / std::sqrt(128.0f);
+                        for (int64_t row = 0; row < nrows_cur; ++row) {
+                            for (int64_t col = 0; col < n_per_row; col += 128) {
+                                float * blk = buf + row * n_per_row + col;
+                                for (int h = 1; h < 128; h <<= 1) {
+                                    for (int j = 0; j < 128; j += h << 1) {
+                                        for (int k = j; k < j + h; ++k) {
+                                            const float u = blk[k];
+                                            const float v = blk[k + h];
+                                            blk[k]     = u + v;
+                                            blk[k + h] = u - v;
+                                        }
+                                    }
+                                }
+                                for (int j = 0; j < 128; ++j) {
+                                    blk[j] *= norm;
+                                }
+                            }
+                        }
+                        if (imatrix != nullptr) {
+                            imatrix_hdmd.resize(n_per_row);
+                            for (int64_t col = 0; col < n_per_row; col += 128) {
+                                double sum = 0.0;
+                                for (int j = 0; j < 128; ++j) {
+                                    sum += (double) imatrix[col + j];
+                                }
+                                const float avg = (float) (sum / 128.0);
+                                for (int j = 0; j < 128; ++j) {
+                                    imatrix_hdmd[col + j] = avg;
+                                }
+                            }
+                            imatrix_use = imatrix_hdmd.data();
+                        }
+                    }
+
                     if (work.size() < nrows_cur*row_size_dst) {
                         work.resize(nrows_cur*row_size_dst);
                     }
@@ -3920,7 +3999,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
                     const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
 
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
+                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix_use, workers, nthread_use);
 
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
@@ -3967,6 +4046,7 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.quantize_output_tensor      =*/ true,
         /*.only_copy                   =*/ false,
         /*.pure                        =*/ false,
+        /*.hadamard                    =*/ false,
         /*.keep_split                  =*/ false,
         /*.dry_run                     =*/ false,
         /*.imatrix                     =*/ nullptr,
